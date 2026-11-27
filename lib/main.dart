@@ -1,8 +1,21 @@
 import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 
-void main() => runApp(const DuetApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  try {
+    await Firebase.initializeApp();
+  } catch (e) {
+    debugPrint('Firebase initialization error: $e');
+  }
+
+  runApp(const DuetApp());
+}
 
 const navy = Color(0xFF10264A);
 const blue = Color(0xFF2864D7);
@@ -38,10 +51,10 @@ class ChatMessage {
   });
 
   Map<String, dynamic> toJson() => {
-    'text': text,
-    'isMe': isMe,
-    'sentAt': sentAt.toIso8601String(),
-  };
+        'text': text,
+        'isMe': isMe,
+        'sentAt': sentAt.toIso8601String(),
+      };
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
     return ChatMessage(
@@ -63,29 +76,58 @@ class _HomeScreenState extends State<HomeScreen> {
   int selectedTab = 0;
   final List<ChatMessage> messages = [];
   bool loading = true;
+  bool firebaseAvailable = false;
 
   @override
   void initState() {
     super.initState();
+    checkFirebase();
     loadMessages();
   }
 
+  Future<void> checkFirebase() async {
+    try {
+      await FirebaseFirestore.instance
+          .collection('duet_test')
+          .limit(1)
+          .get();
+
+      if (mounted) {
+        setState(() => firebaseAvailable = true);
+      }
+    } catch (e) {
+      debugPrint('Firestore connection: $e');
+      if (mounted) {
+        setState(() => firebaseAvailable = false);
+      }
+    }
+  }
+
   Future<void> loadMessages() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('duet_local_chat') ?? '[]';
-    final decoded = jsonDecode(raw) as List;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('duet_local_chat') ?? '[]';
+      final decoded = jsonDecode(raw) as List;
 
-    messages.addAll(
-      decoded.map((e) => ChatMessage.fromJson(
-        Map<String, dynamic>.from(e),
-      )),
-    );
+      messages.addAll(
+        decoded.map(
+          (e) => ChatMessage.fromJson(
+            Map<String, dynamic>.from(e),
+          ),
+        ),
+      );
+    } catch (e) {
+      debugPrint('Message loading error: $e');
+    }
 
-    if (mounted) setState(() => loading = false);
+    if (mounted) {
+      setState(() => loading = false);
+    }
   }
 
   Future<void> saveMessages() async {
     final prefs = await SharedPreferences.getInstance();
+
     await prefs.setString(
       'duet_local_chat',
       jsonEncode(messages.map((m) => m.toJson()).toList()),
@@ -238,12 +280,14 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
         const Spacer(),
-        const Center(
+        Center(
           child: Padding(
-            padding: EdgeInsets.all(20),
+            padding: const EdgeInsets.all(20),
             child: Text(
-              'DUET • Made for connection',
-              style: TextStyle(color: Colors.blueGrey),
+              firebaseAvailable
+                  ? 'DUET • Firebase connected'
+                  : 'DUET • Made for connection',
+              style: const TextStyle(color: Colors.blueGrey),
             ),
           ),
         ),
@@ -378,9 +422,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           margin: const EdgeInsets.only(bottom: 10),
                           padding: const EdgeInsets.all(13),
                           decoration: BoxDecoration(
-                            color: message.isMe
-                                ? blue
-                                : Colors.white,
+                            color: message.isMe ? blue : Colors.white,
                             borderRadius: BorderRadius.circular(17),
                           ),
                           child: Column(
