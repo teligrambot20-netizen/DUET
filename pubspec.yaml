@@ -1,4 +1,4 @@
-name: duet
+name: duet 
 description: DUET messaging app.
 publish_to: 'none'
 version: 1.0.0+1
