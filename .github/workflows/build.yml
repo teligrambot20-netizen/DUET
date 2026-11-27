@@ -22,6 +22,30 @@ jobs:
       - name: Create Android project files
         run: flutter create --platforms=android,ios --project-name duet .
 
+      - name: Configure Firebase Android
+        run: |
+          mkdir -p android/app
+          cp google-services.json android/app/google-services.json
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          settings = Path("android/settings.gradle.kts")
+          app = Path("android/app/build.gradle.kts")
+
+          text = settings.read_text()
+          plugin = '    id("com.google.gms.google-services") version "4.4.2" apply false\n'
+          if "com.google.gms.google-services" not in text:
+              text = text.replace("plugins {", "plugins {\n" + plugin, 1)
+          settings.write_text(text)
+
+          text = app.read_text()
+          plugin = '    id("com.google.gms.google-services")\n'
+          if "com.google.gms.google-services" not in text:
+              text = text.replace("plugins {", "plugins {\n" + plugin, 1)
+          app.write_text(text)
+          PY
+
       - name: Install dependencies
         run: flutter pub get
 
@@ -32,4 +56,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DUET-Android-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: build/app/outputs/flutter-apk/app-release.apkt
