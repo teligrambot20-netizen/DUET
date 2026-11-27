@@ -56,4 +56,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DUET-Android-APK
-          path: build/app/outputs/flutter-apk/app-release.apkt
+          path: build/app/outputs/flutter-apk/app-release.apk
