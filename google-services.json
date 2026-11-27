@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "674929054620",
+    "project_id": "duet-b54b5",
+    "storage_bucket": "duet-b54b5.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:674929054620:android:f680ed30e3dfcaad782e59",
+        "android_client_info": {
+          "package_name": "com.duet.messaging"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAJzokBmGQxcfOPiELP4_il4HZZ9S3Z6f0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
