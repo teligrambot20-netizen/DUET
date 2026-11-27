@@ -1,4 +1,4 @@
-name: Build DUET APK
+name: Build DUET APK 
 
 on:
   workflow_dispatch:
