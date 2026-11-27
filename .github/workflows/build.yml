@@ -1,4 +1,4 @@
-name: Build DUET APK 
+name: Build DUET APK
 
 on:
   workflow_dispatch:
@@ -100,6 +100,104 @@ jobs:
           app.write_text(app_text)
 
           print("Firebase Gradle configuration completed.")
+          PY
+
+      - name: Enable Android Core Library Desugaring
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          app = Path("android/app/build.gradle.kts")
+          is_kts = True
+
+          if not app.exists():
+              app = Path("android/app/build.gradle")
+              is_kts = False
+
+          if not app.exists():
+              raise SystemExit("ERROR: App Gradle file not found!")
+
+          text = app.read_text()
+
+          def find_block(source, name):
+              match = re.search(r'\b' + re.escape(name) + r'\s*\{', source)
+              if not match:
+                  return None
+
+              start = source.find("{", match.start())
+              depth = 0
+
+              for pos in range(start, len(source)):
+                  if source[pos] == "{":
+                      depth += 1
+                  elif source[pos] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return start, pos
+
+              raise SystemExit("ERROR: Could not parse " + name + " block")
+
+          compile_line = (
+              "isCoreLibraryDesugaringEnabled = true"
+              if is_kts else
+              "coreLibraryDesugaringEnabled true"
+          )
+
+          compile_block = find_block(text, "compileOptions")
+
+          if compile_block:
+              start, end = compile_block
+              block = text[start + 1:end]
+
+              if compile_line not in block:
+                  text = text[:end] + "\n        " + compile_line + text[end:]
+          else:
+              android_block = find_block(text, "android")
+
+              if not android_block:
+                  raise SystemExit("ERROR: Android block not found!")
+
+              start, end = android_block
+              compile_block_text = (
+                  "\n    compileOptions {\n"
+                  "        sourceCompatibility = JavaVersion.VERSION_17\n"
+                  "        targetCompatibility = JavaVersion.VERSION_17\n"
+                  "        isCoreLibraryDesugaringEnabled = true\n"
+                  "    }\n"
+                  if is_kts else
+                  "\n    compileOptions {\n"
+                  "        sourceCompatibility JavaVersion.VERSION_17\n"
+                  "        targetCompatibility JavaVersion.VERSION_17\n"
+                  "        coreLibraryDesugaringEnabled true\n"
+                  "    }\n"
+              )
+
+              text = text[:end] + compile_block_text + text[end:]
+
+          dependency_line = (
+              'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
+              if is_kts else
+              "coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
+          )
+
+          dependencies_block = find_block(text, "dependencies")
+
+          if dependencies_block:
+              start, end = dependencies_block
+              block = text[start + 1:end]
+
+              if "desugar_jdk_libs" not in block:
+                  text = text[:end] + "\n    " + dependency_line + text[end:]
+          else:
+              text += (
+                  "\n\ndependencies {\n    " +
+                  dependency_line +
+                  "\n}\n"
+              )
+
+          app.write_text(text)
+          print("Core Library Desugaring enabled successfully.")
           PY
 
       - name: Install dependencies
