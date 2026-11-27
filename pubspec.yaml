@@ -1,5 +1,5 @@
 name: duet
-description: DUET messaging app starter prototype.
+description: DUET messaging app.
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -9,7 +9,11 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+
   shared_preferences: ^2.3.2
+  firebase_core: ^3.8.1
+  cloud_firestore: ^5.5.1
+  firebase_auth: ^5.3.4
 
 dev_dependencies:
   flutter_test:
