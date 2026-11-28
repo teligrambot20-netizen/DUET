@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -9,22 +13,221 @@ const navy = Color(0xFF10264A);
 const blue = Color(0xFF2864D7);
 const pale = Color(0xFFEAF1FF);
 
+const String workerUrl =
+    'https://duet-notifications.madrasapakapul34.workers.dev';
+
 final auth = FirebaseAuth.instance;
 final db = FirebaseFirestore.instance;
+
+final GlobalKey<NavigatorState> navigatorKey =
+    GlobalKey<NavigatorState>();
 
 final FlutterLocalNotificationsPlugin localNotifications =
     FlutterLocalNotificationsPlugin();
 
-const AndroidNotificationChannel duetChannel = AndroidNotificationChannel(
+const AndroidNotificationChannel duetChannel =
+    AndroidNotificationChannel(
   'duet_messages',
   'DUET Messages',
   description: 'Notifications for new DUET messages',
   importance: Importance.high,
 );
 
+String? pendingNotificationChatId;
+String? openingNotificationChatId;
+
 @pragma('vm:entry-point')
-Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+Future<void> firebaseMessagingBackgroundHandler(
+  RemoteMessage message,
+) async {
   await Firebase.initializeApp();
+}
+
+Future<void> saveFcmToken([String? refreshedToken]) async {
+  try {
+    final user = auth.currentUser;
+    if (user == null) return;
+
+    final token = refreshedToken ??
+        await FirebaseMessaging.instance.getToken();
+
+    if (token == null || token.isEmpty) return;
+
+    await db
+        .collection('users')
+        .doc(user.uid)
+        .collection('fcmTokens')
+        .doc(token)
+        .set({
+      'token': token,
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
+  } catch (e) {
+    debugPrint('FCM token save failed: $e');
+  }
+}
+
+Future<void> removeCurrentFcmToken() async {
+  try {
+    final user = auth.currentUser;
+    if (user == null) return;
+
+    final token = await FirebaseMessaging.instance.getToken();
+
+    if (token == null || token.isEmpty) return;
+
+    await db
+        .collection('users')
+        .doc(user.uid)
+        .collection('fcmTokens')
+        .doc(token)
+        .delete();
+  } catch (e) {
+    debugPrint('FCM token removal failed: $e');
+  }
+}
+
+void setupTokenListeners() {
+  auth.authStateChanges().listen((user) {
+    if (user != null) {
+      saveFcmToken();
+    }
+  });
+
+  FirebaseMessaging.instance.onTokenRefresh.listen((token) {
+    saveFcmToken(token);
+  });
+}
+
+Future<void> sendWorkerNotification({
+  required String chatId,
+  required String messageId,
+}) async {
+  final user = auth.currentUser;
+  if (user == null) return;
+
+  HttpClient? client;
+
+  try {
+    final idToken = await user.getIdToken();
+
+    if (idToken == null || idToken.isEmpty) return;
+
+    client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 15);
+
+    final uri = Uri.parse(workerUrl);
+    final request = await client.postUrl(uri).timeout(
+      const Duration(seconds: 20),
+    );
+
+    request.headers.set(
+      HttpHeaders.authorizationHeader,
+      'Bearer $idToken',
+    );
+
+    request.headers.contentType = ContentType.json;
+
+    request.write(jsonEncode({
+      'chatId': chatId,
+      'messageId': messageId,
+    }));
+
+    final response = await request.close().timeout(
+      const Duration(seconds: 25),
+    );
+
+    final responseText = await response
+        .transform(utf8.decoder)
+        .join();
+
+    if (response.statusCode < 200 ||
+        response.statusCode >= 300) {
+      debugPrint(
+        'DUET Worker response: ${response.statusCode} $responseText',
+      );
+    } else {
+      debugPrint('DUET notification request successful.');
+    }
+  } catch (e) {
+    debugPrint('DUET Worker request failed: $e');
+  } finally {
+    client?.close(force: true);
+  }
+}
+
+Future<void> openNotificationChat(String chatId) async {
+  if (chatId.isEmpty) return;
+
+  if (auth.currentUser == null) {
+    pendingNotificationChatId = chatId;
+    return;
+  }
+
+  if (openingNotificationChatId == chatId) return;
+
+  final context = navigatorKey.currentContext;
+
+  if (context == null) {
+    pendingNotificationChatId = chatId;
+    return;
+  }
+
+  openingNotificationChatId = chatId;
+  pendingNotificationChatId = null;
+
+  try {
+    final chatSnapshot =
+        await db.collection('chats').doc(chatId).get();
+
+    if (!chatSnapshot.exists) return;
+
+    final data = chatSnapshot.data()!;
+    final members = List<String>.from(
+      data['participants'] ?? [],
+    );
+
+    final currentUid = auth.currentUser?.uid;
+
+    if (currentUid == null || !members.contains(currentUid)) {
+      return;
+    }
+
+    final otherUid = members.firstWhere(
+      (id) => id != currentUid,
+      orElse: () => '',
+    );
+
+    if (otherUid.isEmpty) return;
+
+    final userSnapshot =
+        await db.collection('users').doc(otherUid).get();
+
+    final otherName =
+        userSnapshot.data()?['name'] ?? 'DUET User';
+
+    final latestContext = navigatorKey.currentContext;
+
+    if (latestContext == null ||
+        auth.currentUser?.uid != currentUid) {
+      pendingNotificationChatId = chatId;
+      return;
+    }
+
+    await navigatorKey.currentState?.push(
+      MaterialPageRoute(
+        builder: (_) => ChatRoom(
+          chatId: chatId,
+          otherUid: otherUid,
+          otherName: otherName,
+        ),
+      ),
+    );
+  } catch (e) {
+    debugPrint('Notification chat opening failed: $e');
+  } finally {
+    openingNotificationChatId = null;
+  }
 }
 
 Future<void> setupNotifications() async {
@@ -35,10 +238,20 @@ Future<void> setupNotifications() async {
     android: androidSettings,
   );
 
-  await localNotifications.initialize(initializationSettings);
+  await localNotifications.initialize(
+    initializationSettings,
+    onDidReceiveNotificationResponse: (response) {
+      final chatId = response.payload;
 
-  final androidPlugin = localNotifications.resolvePlatformSpecificImplementation<
-      AndroidFlutterLocalNotificationsPlugin>();
+      if (chatId != null && chatId.isNotEmpty) {
+        openNotificationChat(chatId);
+      }
+    },
+  );
+
+  final androidPlugin =
+      localNotifications.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
 
   await androidPlugin?.createNotificationChannel(duetChannel);
 
@@ -52,6 +265,8 @@ Future<void> setupNotifications() async {
     final notification = message.notification;
 
     if (notification == null) return;
+
+    final chatId = message.data['chatId']?.toString();
 
     await localNotifications.show(
       message.hashCode,
@@ -67,8 +282,28 @@ Future<void> setupNotifications() async {
           icon: '@mipmap/ic_launcher',
         ),
       ),
+      payload: chatId,
     );
   });
+
+  FirebaseMessaging.onMessageOpenedApp.listen((message) {
+    final chatId = message.data['chatId']?.toString();
+
+    if (chatId != null && chatId.isNotEmpty) {
+      openNotificationChat(chatId);
+    }
+  });
+
+  final initialMessage =
+      await FirebaseMessaging.instance.getInitialMessage();
+
+  if (initialMessage != null) {
+    final chatId = initialMessage.data['chatId']?.toString();
+
+    if (chatId != null && chatId.isNotEmpty) {
+      pendingNotificationChatId = chatId;
+    }
+  }
 }
 
 Future<void> main() async {
@@ -81,6 +316,8 @@ Future<void> main() async {
   );
 
   await setupNotifications();
+
+  setupTokenListeners();
 
   runApp(const DuetApp());
 }
@@ -97,7 +334,8 @@ String cleanPhone(String value) {
   return number;
 }
 
-String loginEmail(String phone) => '$phone@duet-login.example';
+String loginEmail(String phone) =>
+    '$phone@duet-login.example';
 
 String makeChatId(String a, String b) {
   final ids = [a, b]..sort();
@@ -109,7 +347,9 @@ String formatTime(Timestamp? timestamp) {
 
   final date = timestamp.toDate();
 
-  final hour = date.hour % 12 == 0 ? 12 : date.hour % 12;
+  final hour =
+      date.hour % 12 == 0 ? 12 : date.hour % 12;
+
   final minute = date.minute.toString().padLeft(2, '0');
   final period = date.hour >= 12 ? 'PM' : 'AM';
 
@@ -122,6 +362,7 @@ class DuetApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: navigatorKey,
       title: 'DUET',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
@@ -149,6 +390,14 @@ class AuthGate extends StatelessWidget {
         }
 
         if (snapshot.hasData) {
+          final pendingId = pendingNotificationChatId;
+
+          if (pendingId != null) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              openNotificationChat(pendingId);
+            });
+          }
+
           return const HomeScreen();
         }
 
@@ -222,7 +471,8 @@ class _LoginScreenState extends State<LoginScreen> {
 
     try {
       if (registering) {
-        final credential = await auth.createUserWithEmailAndPassword(
+        final credential =
+            await auth.createUserWithEmailAndPassword(
           email: loginEmail(phone),
           password: password,
         );
@@ -279,7 +529,9 @@ class _LoginScreenState extends State<LoginScreen> {
       showMessage('সমস্যা হয়েছে: $e');
     }
 
-    if (mounted) setState(() => loading = false);
+    if (mounted) {
+      setState(() => loading = false);
+    }
   }
 
   @override
@@ -308,12 +560,18 @@ class _LoginScreenState extends State<LoginScreen> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  registering ? 'Create your account' : 'Welcome back',
+                  registering
+                      ? 'Create your account'
+                      : 'Welcome back',
                   style: const TextStyle(color: Colors.blueGrey),
                 ),
                 const SizedBox(height: 28),
                 if (registering)
-                  buildField(nameController, 'আপনার নাম', Icons.person),
+                  buildField(
+                    nameController,
+                    'আপনার নাম',
+                    Icons.person,
+                  ),
                 buildField(
                   phoneController,
                   'মোবাইল নম্বর',
@@ -340,7 +598,9 @@ class _LoginScreenState extends State<LoginScreen> {
                       setState(() => hidePassword = !hidePassword);
                     },
                     child: Text(
-                      hidePassword ? 'পাসওয়ার্ড দেখুন' : 'পাসওয়ার্ড লুকান',
+                      hidePassword
+                          ? 'পাসওয়ার্ড দেখুন'
+                          : 'পাসওয়ার্ড লুকান',
                     ),
                   ),
                 ),
@@ -349,7 +609,9 @@ class _LoginScreenState extends State<LoginScreen> {
                   width: double.infinity,
                   height: 52,
                   child: FilledButton(
-                    style: FilledButton.styleFrom(backgroundColor: blue),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: blue,
+                    ),
                     onPressed: loading ? null : submit,
                     child: loading
                         ? const SizedBox(
@@ -360,14 +622,20 @@ class _LoginScreenState extends State<LoginScreen> {
                               strokeWidth: 2,
                             ),
                           )
-                        : Text(registering ? 'রেজিস্ট্রেশন' : 'লগইন'),
+                        : Text(
+                            registering ? 'রেজিস্ট্রেশন' : 'লগইন',
+                          ),
                   ),
                 ),
                 const SizedBox(height: 12),
                 TextButton(
                   onPressed: loading
                       ? null
-                      : () => setState(() => registering = !registering),
+                      : () {
+                          setState(() {
+                            registering = !registering;
+                          });
+                        },
                   child: Text(
                     registering
                         ? 'আগে অ্যাকাউন্ট আছে? লগইন করুন'
@@ -526,6 +794,7 @@ class ChatsPage extends StatelessWidget {
               docs.sort((a, b) {
                 final at = a.data()['updatedAt'] as Timestamp?;
                 final bt = b.data()['updatedAt'] as Timestamp?;
+
                 return (bt?.millisecondsSinceEpoch ?? 0)
                     .compareTo(at?.millisecondsSinceEpoch ?? 0);
               });
@@ -542,8 +811,10 @@ class ChatsPage extends StatelessWidget {
                 itemCount: docs.length,
                 itemBuilder: (context, index) {
                   final chat = docs[index].data();
-                  final members =
-                      List<String>.from(chat['participants'] ?? []);
+
+                  final members = List<String>.from(
+                    chat['participants'] ?? [],
+                  );
 
                   final otherUid = members.firstWhere(
                     (id) => id != uid,
@@ -657,7 +928,9 @@ class _ContactsPageState extends State<ContactsPage> {
       errorText = 'খুঁজতে সমস্যা হয়েছে: $e';
     }
 
-    if (mounted) setState(() => searching = false);
+    if (mounted) {
+      setState(() => searching = false);
+    }
   }
 
   @override
@@ -860,8 +1133,9 @@ class _ChatRoomState extends State<ChatRoom> {
 
     final uid = auth.currentUser!.uid;
 
-    final ownNewMessage =
-        newDocs.any((doc) => doc.data()['senderId'] == uid);
+    final ownNewMessage = newDocs.any(
+      (doc) => doc.data()['senderId'] == uid,
+    );
 
     final incomingCount = newDocs
         .where((doc) => doc.data()['senderId'] != uid)
@@ -914,6 +1188,15 @@ class _ChatRoomState extends State<ChatRoom> {
       );
 
       await batch.commit();
+
+      // Notification request is separate from message sending.
+      // A Worker failure will not undo the Firestore message.
+      unawaited(
+        sendWorkerNotification(
+          chatId: widget.chatId,
+          messageId: messageRef.id,
+        ),
+      );
     } catch (e) {
       controller.text = text;
 
@@ -924,7 +1207,9 @@ class _ChatRoomState extends State<ChatRoom> {
       }
     }
 
-    if (mounted) setState(() => sending = false);
+    if (mounted) {
+      setState(() => sending = false);
+    }
   }
 
   Future<void> updateMessageStatus(
@@ -939,14 +1224,18 @@ class _ChatRoomState extends State<ChatRoom> {
 
       if (data['senderId'] == uid) continue;
 
-      final delivered = List<String>.from(data['deliveredTo'] ?? []);
-      final readBy = List<String>.from(data['readBy'] ?? []);
+      final delivered =
+          List<String>.from(data['deliveredTo'] ?? []);
+
+      final readBy =
+          List<String>.from(data['readBy'] ?? []);
 
       if (!delivered.contains(uid) || !readBy.contains(uid)) {
         batch.update(doc.reference, {
           'deliveredTo': FieldValue.arrayUnion([uid]),
           'readBy': FieldValue.arrayUnion([uid]),
         });
+
         hasChanges = true;
       }
     }
@@ -1043,9 +1332,14 @@ class _ChatRoomState extends State<ChatRoom> {
                         final mine = data['senderId'] == uid;
 
                         final delivered =
-                            List<String>.from(data['deliveredTo'] ?? []);
+                            List<String>.from(
+                          data['deliveredTo'] ?? [],
+                        );
+
                         final readBy =
-                            List<String>.from(data['readBy'] ?? []);
+                            List<String>.from(
+                          data['readBy'] ?? [],
+                        );
 
                         final seen = readBy.contains(widget.otherUid);
                         final received =
@@ -1059,8 +1353,9 @@ class _ChatRoomState extends State<ChatRoom> {
                               ? Alignment.centerRight
                               : Alignment.centerLeft,
                           child: Container(
-                            constraints:
-                                const BoxConstraints(maxWidth: 290),
+                            constraints: const BoxConstraints(
+                              maxWidth: 290,
+                            ),
                             margin: const EdgeInsets.only(bottom: 10),
                             padding: const EdgeInsets.all(13),
                             decoration: BoxDecoration(
@@ -1231,6 +1526,7 @@ class ProfilePage extends StatelessWidget {
               const SizedBox(height: 20),
               FilledButton.icon(
                 onPressed: () async {
+                  await removeCurrentFcmToken();
                   await auth.signOut();
                 },
                 icon: const Icon(Icons.logout),
