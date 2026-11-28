@@ -1,4 +1,4 @@
-name: Deploy DUET Firebase Functions
+name: Deploy DUET Firebase Functions 
 
 on:
   workflow_dispatch:
