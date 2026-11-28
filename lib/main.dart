@@ -1,7 +1,9 @@
-import 'package:flutter/material.dart'; 
+import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 const navy = Color(0xFF10264A);
 const blue = Color(0xFF2864D7);
@@ -10,9 +12,76 @@ const pale = Color(0xFFEAF1FF);
 final auth = FirebaseAuth.instance;
 final db = FirebaseFirestore.instance;
 
+final FlutterLocalNotificationsPlugin localNotifications =
+    FlutterLocalNotificationsPlugin();
+
+const AndroidNotificationChannel duetChannel = AndroidNotificationChannel(
+  'duet_messages',
+  'DUET Messages',
+  description: 'Notifications for new DUET messages',
+  importance: Importance.high,
+);
+
+@pragma('vm:entry-point')
+Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+  await Firebase.initializeApp();
+}
+
+Future<void> setupNotifications() async {
+  const androidSettings =
+      AndroidInitializationSettings('@mipmap/ic_launcher');
+
+  const initializationSettings = InitializationSettings(
+    android: androidSettings,
+  );
+
+  await localNotifications.initialize(initializationSettings);
+
+  final androidPlugin = localNotifications.resolvePlatformSpecificImplementation<
+      AndroidFlutterLocalNotificationsPlugin>();
+
+  await androidPlugin?.createNotificationChannel(duetChannel);
+
+  await FirebaseMessaging.instance.requestPermission(
+    alert: true,
+    badge: true,
+    sound: true,
+  );
+
+  FirebaseMessaging.onMessage.listen((RemoteMessage message) async {
+    final notification = message.notification;
+
+    if (notification == null) return;
+
+    await localNotifications.show(
+      message.hashCode,
+      notification.title ?? 'DUET',
+      notification.body ?? '',
+      NotificationDetails(
+        android: AndroidNotificationDetails(
+          duetChannel.id,
+          duetChannel.name,
+          channelDescription: duetChannel.description,
+          importance: Importance.high,
+          priority: Priority.high,
+          icon: '@mipmap/ic_launcher',
+        ),
+      ),
+    );
+  });
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
   await Firebase.initializeApp();
+
+  FirebaseMessaging.onBackgroundMessage(
+    firebaseMessagingBackgroundHandler,
+  );
+
+  await setupNotifications();
+
   runApp(const DuetApp());
 }
 
@@ -33,6 +102,18 @@ String loginEmail(String phone) => '$phone@duet-login.example';
 String makeChatId(String a, String b) {
   final ids = [a, b]..sort();
   return '${ids[0]}_${ids[1]}';
+}
+
+String formatTime(Timestamp? timestamp) {
+  if (timestamp == null) return '...';
+
+  final date = timestamp.toDate();
+
+  final hour = date.hour % 12 == 0 ? 12 : date.hour % 12;
+  final minute = date.minute.toString().padLeft(2, '0');
+  final period = date.hour >= 12 ? 'PM' : 'AM';
+
+  return '$hour:$minute $period';
 }
 
 class DuetApp extends StatelessWidget {
@@ -105,6 +186,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
   void showMessage(String text) {
     if (!mounted) return;
+
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(text)),
     );
@@ -231,11 +313,7 @@ class _LoginScreenState extends State<LoginScreen> {
                 ),
                 const SizedBox(height: 28),
                 if (registering)
-                  buildField(
-                    nameController,
-                    'আপনার নাম',
-                    Icons.person,
-                  ),
+                  buildField(nameController, 'আপনার নাম', Icons.person),
                 buildField(
                   phoneController,
                   'মোবাইল নম্বর',
@@ -271,9 +349,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   width: double.infinity,
                   height: 52,
                   child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: blue,
-                    ),
+                    style: FilledButton.styleFrom(backgroundColor: blue),
                     onPressed: loading ? null : submit,
                     child: loading
                         ? const SizedBox(
@@ -468,6 +544,7 @@ class ChatsPage extends StatelessWidget {
                   final chat = docs[index].data();
                   final members =
                       List<String>.from(chat['participants'] ?? []);
+
                   final otherUid = members.firstWhere(
                     (id) => id != uid,
                     orElse: () => '',
@@ -509,11 +586,7 @@ class ChatsPage extends StatelessWidget {
                           ),
                           trailing: const Icon(Icons.chevron_right),
                           onTap: () {
-                            openChatRoom(
-                              context,
-                              otherUid,
-                              name,
-                            );
+                            openChatRoom(context, otherUid, name);
                           },
                         ),
                       );
@@ -711,12 +784,100 @@ class _ChatRoomState extends State<ChatRoom> {
   final scrollController = ScrollController();
 
   bool sending = false;
+  bool isNearBottom = true;
+  bool firstSnapshotLoaded = false;
+
+  int newMessagesCount = 0;
+
+  final Set<String> knownMessageIds = {};
 
   CollectionReference<Map<String, dynamic>> get messages {
     return db
         .collection('chats')
         .doc(widget.chatId)
         .collection('messages');
+  }
+
+  void scrollToBottom({bool clearCount = true}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !scrollController.hasClients) return;
+
+      scrollController.animateTo(
+        scrollController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOut,
+      );
+
+      if (clearCount && newMessagesCount != 0) {
+        setState(() => newMessagesCount = 0);
+      }
+    });
+  }
+
+  void onScroll() {
+    if (!scrollController.hasClients) return;
+
+    final position = scrollController.position;
+
+    final nearBottom =
+        position.maxScrollExtent - position.pixels < 150;
+
+    if (nearBottom != isNearBottom) {
+      isNearBottom = nearBottom;
+    }
+
+    if (nearBottom && newMessagesCount > 0 && mounted) {
+      setState(() => newMessagesCount = 0);
+    }
+  }
+
+  void processNewMessages(
+    List<QueryDocumentSnapshot<Map<String, dynamic>>> docs,
+  ) {
+    if (!firstSnapshotLoaded) {
+      firstSnapshotLoaded = true;
+
+      for (final doc in docs) {
+        knownMessageIds.add(doc.id);
+      }
+
+      if (docs.isNotEmpty) {
+        scrollToBottom();
+      }
+
+      return;
+    }
+
+    final newDocs = docs
+        .where((doc) => !knownMessageIds.contains(doc.id))
+        .toList();
+
+    if (newDocs.isEmpty) return;
+
+    for (final doc in newDocs) {
+      knownMessageIds.add(doc.id);
+    }
+
+    final uid = auth.currentUser!.uid;
+
+    final ownNewMessage =
+        newDocs.any((doc) => doc.data()['senderId'] == uid);
+
+    final incomingCount = newDocs
+        .where((doc) => doc.data()['senderId'] != uid)
+        .length;
+
+    if (isNearBottom || ownNewMessage) {
+      scrollToBottom();
+    } else if (incomingCount > 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+
+        setState(() {
+          newMessagesCount += incomingCount;
+        });
+      });
+    }
   }
 
   Future<void> sendMessage() async {
@@ -800,7 +961,14 @@ class _ChatRoomState extends State<ChatRoom> {
   }
 
   @override
+  void initState() {
+    super.initState();
+    scrollController.addListener(onScroll);
+  }
+
+  @override
   void dispose() {
+    scrollController.removeListener(onScroll);
     controller.dispose();
     scrollController.dispose();
     super.dispose();
@@ -852,6 +1020,7 @@ class _ChatRoomState extends State<ChatRoom> {
 
                 final docs = snapshot.data!.docs;
 
+                processNewMessages(docs);
                 updateMessageStatus(snapshot.data!);
 
                 if (docs.isEmpty) {
@@ -863,91 +1032,118 @@ class _ChatRoomState extends State<ChatRoom> {
                   );
                 }
 
-                return ListView.builder(
-                  controller: scrollController,
-                  padding: const EdgeInsets.all(15),
-                  itemCount: docs.length,
-                  itemBuilder: (context, index) {
-                    final data = docs[index].data();
-                    final mine = data['senderId'] == uid;
+                return Stack(
+                  children: [
+                    ListView.builder(
+                      controller: scrollController,
+                      padding: const EdgeInsets.all(15),
+                      itemCount: docs.length,
+                      itemBuilder: (context, index) {
+                        final data = docs[index].data();
+                        final mine = data['senderId'] == uid;
 
-                    final delivered =
-                        List<String>.from(data['deliveredTo'] ?? []);
-                    final readBy =
-                        List<String>.from(data['readBy'] ?? []);
+                        final delivered =
+                            List<String>.from(data['deliveredTo'] ?? []);
+                        final readBy =
+                            List<String>.from(data['readBy'] ?? []);
 
-                    final seen = readBy.contains(widget.otherUid);
-                    final received = delivered.contains(widget.otherUid);
+                        final seen = readBy.contains(widget.otherUid);
+                        final received =
+                            delivered.contains(widget.otherUid);
 
-                    final timestamp = data['createdAt'] as Timestamp?;
-                    final date = timestamp?.toDate();
+                        final timestamp =
+                            data['createdAt'] as Timestamp?;
 
-                    return Align(
-                      alignment: mine
-                          ? Alignment.centerRight
-                          : Alignment.centerLeft,
-                      child: Container(
-                        constraints: const BoxConstraints(maxWidth: 290),
-                        margin: const EdgeInsets.only(bottom: 10),
-                        padding: const EdgeInsets.all(13),
-                        decoration: BoxDecoration(
-                          color: mine ? blue : Colors.white,
-                          borderRadius: BorderRadius.circular(17),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text(
-                              data['text'] ?? '',
-                              style: TextStyle(
-                                color: mine ? Colors.white : navy,
-                                fontSize: 15,
-                              ),
+                        return Align(
+                          alignment: mine
+                              ? Alignment.centerRight
+                              : Alignment.centerLeft,
+                          child: Container(
+                            constraints:
+                                const BoxConstraints(maxWidth: 290),
+                            margin: const EdgeInsets.only(bottom: 10),
+                            padding: const EdgeInsets.all(13),
+                            decoration: BoxDecoration(
+                              color: mine ? blue : Colors.white,
+                              borderRadius: BorderRadius.circular(17),
                             ),
-                            const SizedBox(height: 5),
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.end,
                               children: [
                                 Text(
-                                  date == null
-                                      ? '...'
-                                      : '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}',
+                                  data['text'] ?? '',
                                   style: TextStyle(
-                                    color: mine
-                                        ? Colors.white70
-                                        : Colors.blueGrey,
-                                    fontSize: 10,
+                                    color: mine ? Colors.white : navy,
+                                    fontSize: 15,
                                   ),
                                 ),
-                                if (mine) ...[
-                                  const SizedBox(width: 5),
-                                  Icon(
-                                    seen
-                                        ? Icons.done_all
-                                        : received
+                                const SizedBox(height: 5),
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      formatTime(timestamp),
+                                      style: TextStyle(
+                                        color: mine
+                                            ? Colors.white70
+                                            : Colors.blueGrey,
+                                        fontSize: 10,
+                                      ),
+                                    ),
+                                    if (mine) ...[
+                                      const SizedBox(width: 5),
+                                      Icon(
+                                        seen
                                             ? Icons.done_all
-                                            : Icons.check,
-                                    size: 15,
-                                    color: seen
-                                        ? Colors.lightBlueAccent
-                                        : Colors.white70,
+                                            : received
+                                                ? Icons.done_all
+                                                : Icons.check,
+                                        size: 15,
+                                        color: seen
+                                            ? Colors.lightBlueAccent
+                                            : Colors.white70,
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                if (mine && seen)
+                                  const Text(
+                                    'Seen',
+                                    style: TextStyle(
+                                      color: Colors.lightBlueAccent,
+                                      fontSize: 10,
+                                    ),
                                   ),
-                                ],
                               ],
                             ),
-                            if (mine && seen)
-                              const Text(
-                                'Seen',
-                                style: TextStyle(
-                                  color: Colors.lightBlueAccent,
-                                  fontSize: 10,
-                                ),
-                              ),
-                          ],
+                          ),
+                        );
+                      },
+                    ),
+                    if (newMessagesCount > 0)
+                      Positioned(
+                        bottom: 14,
+                        left: 0,
+                        right: 0,
+                        child: Center(
+                          child: FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: blue,
+                              foregroundColor: Colors.white,
+                              elevation: 5,
+                            ),
+                            onPressed: () {
+                              scrollToBottom();
+                            },
+                            icon: const Icon(Icons.arrow_downward),
+                            label: Text(
+                              '$newMessagesCount New '
+                              '${newMessagesCount == 1 ? 'Message' : 'Messages'}',
+                            ),
+                          ),
                         ),
                       ),
-                    );
-                  },
+                  ],
                 );
               },
             ),
