@@ -16,25 +16,21 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Get source code
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Setup Java
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 3. Setup Flutter
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      # 4. Check project files
       - name: Check Flutter project
         run: |
           if [ ! -f pubspec.yaml ]; then
@@ -52,7 +48,6 @@ jobs:
             exit 1
           fi
 
-      # 5. Configure Firebase Android
       - name: Configure Firebase Android
         run: |
           python3 - <<'PY'
@@ -80,7 +75,6 @@ jobs:
           print("Firebase configuration copied successfully.")
           PY
 
-      # 6. Configure Google Services Gradle Plugin
       - name: Configure Google Services Plugin
         run: |
           python3 - <<'PY'
@@ -137,7 +131,6 @@ jobs:
           print("Google Services Plugin configured.")
           PY
 
-      # 7. Enable Core Library Desugaring
       - name: Enable Android Core Library Desugaring
         run: |
           python3 - <<'PY'
@@ -241,7 +234,6 @@ jobs:
           print("Core Library Desugaring configured.")
           PY
 
-      # 8. Configure Android Notification Permission
       - name: Configure Notification Permission
         run: |
           python3 - <<'PY'
@@ -273,7 +265,6 @@ jobs:
           print("Notification permission configured.")
           PY
 
-      # 9. Fix Gradle Wrapper Permission
       - name: Fix Gradle Wrapper
         run: |
           if [ -f android/gradlew ]; then
@@ -283,12 +274,10 @@ jobs:
             exit 1
           fi
 
-      # 10. Install Flutter Dependencies
       - name: Install Flutter Dependencies
         run: flutter pub get
 
-      # 11. Verify Flutter Dependencies
-      - name: Verify Firebase and Notification Packages
+      - name: Verify Flutter Dependencies
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -302,6 +291,9 @@ jobs:
               "firebase_messaging:",
               "flutter_local_notifications:",
               "cloud_functions:",
+              "flutter_localizations:",
+              "connectivity_plus:",
+              "intl:",
           ]
 
           missing = [
@@ -315,14 +307,12 @@ jobs:
                   print("-", package)
               raise SystemExit(1)
 
-          print("Required DUET Firebase packages found.")
+          print("All required DUET packages found.")
           PY
 
-      # 12. Build Release APK
       - name: Build DUET APK
         run: flutter build apk --release
 
-      # 13. Verify APK
       - name: Verify APK
         run: |
           APK="build/app/outputs/flutter-apk/app-release.apk"
@@ -335,7 +325,6 @@ jobs:
           ls -lh "$APK"
           echo "DUET APK generated successfully."
 
-      # 14. Upload APK
       - name: Upload DUET APK
         uses: actions/upload-artifact@v4
         with:
