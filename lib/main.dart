@@ -3,11 +3,15 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 
 const navy = Color(0xFF10264A);
 const blue = Color(0xFF2864D7);
@@ -33,8 +37,31 @@ const AndroidNotificationChannel duetChannel =
   importance: Importance.high,
 );
 
+final ValueNotifier<Locale> appLocale =
+    ValueNotifier<Locale>(const Locale('bn'));
+
 String? pendingNotificationChatId;
 String? openingNotificationChatId;
+
+String tr(String bn, String en) {
+  return appLocale.value.languageCode == 'bn' ? bn : en;
+}
+
+Future<void> changeLanguage(String languageCode) async {
+  appLocale.value = Locale(languageCode);
+
+  final prefs = await SharedPreferences.getInstance();
+  await prefs.setString('duet_language', languageCode);
+}
+
+Future<void> loadLanguage() async {
+  final prefs = await SharedPreferences.getInstance();
+  final language = prefs.getString('duet_language') ?? 'bn';
+
+  appLocale.value = Locale(
+    language == 'en' ? 'en' : 'bn',
+  );
+}
 
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(
@@ -73,7 +100,6 @@ Future<void> removeCurrentFcmToken() async {
     if (user == null) return;
 
     final token = await FirebaseMessaging.instance.getToken();
-
     if (token == null || token.isEmpty) return;
 
     await db
@@ -110,16 +136,14 @@ Future<void> sendWorkerNotification({
 
   try {
     final idToken = await user.getIdToken();
-
     if (idToken == null || idToken.isEmpty) return;
 
     client = HttpClient();
     client.connectionTimeout = const Duration(seconds: 15);
 
-    final uri = Uri.parse(workerUrl);
-    final request = await client.postUrl(uri).timeout(
-      const Duration(seconds: 20),
-    );
+    final request = await client
+        .postUrl(Uri.parse(workerUrl))
+        .timeout(const Duration(seconds: 20));
 
     request.headers.set(
       HttpHeaders.authorizationHeader,
@@ -137,9 +161,8 @@ Future<void> sendWorkerNotification({
       const Duration(seconds: 25),
     );
 
-    final responseText = await response
-        .transform(utf8.decoder)
-        .join();
+    final responseText =
+        await response.transform(utf8.decoder).join();
 
     if (response.statusCode < 200 ||
         response.statusCode >= 300) {
@@ -166,9 +189,7 @@ Future<void> openNotificationChat(String chatId) async {
 
   if (openingNotificationChatId == chatId) return;
 
-  final context = navigatorKey.currentContext;
-
-  if (context == null) {
+  if (navigatorKey.currentContext == null) {
     pendingNotificationChatId = chatId;
     return;
   }
@@ -182,9 +203,8 @@ Future<void> openNotificationChat(String chatId) async {
 
     if (!chatSnapshot.exists) return;
 
-    final data = chatSnapshot.data()!;
     final members = List<String>.from(
-      data['participants'] ?? [],
+      chatSnapshot.data()?['participants'] ?? [],
     );
 
     final currentUid = auth.currentUser?.uid;
@@ -206,9 +226,7 @@ Future<void> openNotificationChat(String chatId) async {
     final otherName =
         userSnapshot.data()?['name'] ?? 'DUET User';
 
-    final latestContext = navigatorKey.currentContext;
-
-    if (latestContext == null ||
+    if (navigatorKey.currentContext == null ||
         auth.currentUser?.uid != currentUid) {
       pendingNotificationChatId = chatId;
       return;
@@ -261,9 +279,8 @@ Future<void> setupNotifications() async {
     sound: true,
   );
 
-  FirebaseMessaging.onMessage.listen((RemoteMessage message) async {
+  FirebaseMessaging.onMessage.listen((message) async {
     final notification = message.notification;
-
     if (notification == null) return;
 
     final chatId = message.data['chatId']?.toString();
@@ -310,13 +327,13 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   await Firebase.initializeApp();
+  await loadLanguage();
 
   FirebaseMessaging.onBackgroundMessage(
     firebaseMessagingBackgroundHandler,
   );
 
   await setupNotifications();
-
   setupTokenListeners();
 
   runApp(const DuetApp());
@@ -346,10 +363,7 @@ String formatTime(Timestamp? timestamp) {
   if (timestamp == null) return '...';
 
   final date = timestamp.toDate();
-
-  final hour =
-      date.hour % 12 == 0 ? 12 : date.hour % 12;
-
+  final hour = date.hour % 12 == 0 ? 12 : date.hour % 12;
   final minute = date.minute.toString().padLeft(2, '0');
   final period = date.hour >= 12 ? 'PM' : 'AM';
 
@@ -361,16 +375,27 @@ class DuetApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      navigatorKey: navigatorKey,
-      title: 'DUET',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(seedColor: blue),
-        scaffoldBackgroundColor: const Color(0xFFF7F9FC),
-      ),
-      home: const AuthGate(),
+    return ValueListenableBuilder<Locale>(
+      valueListenable: appLocale,
+      builder: (context, locale, child) {
+        return MaterialApp(
+          navigatorKey: navigatorKey,
+          title: 'DUET',
+          debugShowCheckedModeBanner: false,
+          locale: locale,
+          supportedLocales: const [
+            Locale('bn'),
+            Locale('en'),
+          ],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          theme: ThemeData(
+            useMaterial3: true,
+            colorScheme: ColorScheme.fromSeed(seedColor: blue),
+            scaffoldBackgroundColor: const Color(0xFFF7F9FC),
+          ),
+          home: const AuthGate(),
+        );
+      },
     );
   }
 }
@@ -446,23 +471,32 @@ class _LoginScreenState extends State<LoginScreen> {
     final password = passwordController.text;
 
     if (phone.length != 11 || !phone.startsWith('01')) {
-      showMessage('সঠিক ১১ সংখ্যার বাংলাদেশি মোবাইল নম্বর লিখুন।');
+      showMessage(tr(
+        'সঠিক ১১ সংখ্যার বাংলাদেশি মোবাইল নম্বর লিখুন।',
+        'Enter a valid 11-digit Bangladesh mobile number.',
+      ));
       return;
     }
 
     if (password.length < 6) {
-      showMessage('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
+      showMessage(tr(
+        'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।',
+        'Password must be at least 6 characters.',
+      ));
       return;
     }
 
     if (registering) {
       if (nameController.text.trim().isEmpty) {
-        showMessage('আপনার নাম লিখুন।');
+        showMessage(tr('আপনার নাম লিখুন।', 'Enter your name.'));
         return;
       }
 
       if (password != confirmController.text) {
-        showMessage('দুটি পাসওয়ার্ড মিলছে না।');
+        showMessage(tr(
+          'দুটি পাসওয়ার্ড মিলছে না।',
+          'The passwords do not match.',
+        ));
         return;
       }
     }
@@ -509,21 +543,33 @@ class _LoginScreenState extends State<LoginScreen> {
     } on FirebaseAuthException catch (e) {
       switch (e.code) {
         case 'email-already-in-use':
-          showMessage('এই নম্বর দিয়ে আগে অ্যাকাউন্ট খোলা হয়েছে।');
+          showMessage(tr(
+            'এই নম্বর দিয়ে আগে অ্যাকাউন্ট খোলা হয়েছে।',
+            'An account already exists for this number.',
+          ));
           break;
         case 'user-not-found':
         case 'wrong-password':
         case 'invalid-credential':
-          showMessage('মোবাইল নম্বর অথবা পাসওয়ার্ড ভুল।');
+          showMessage(tr(
+            'মোবাইল নম্বর অথবা পাসওয়ার্ড ভুল।',
+            'Incorrect phone number or password.',
+          ));
           break;
         case 'weak-password':
-          showMessage('আরও শক্তিশালী পাসওয়ার্ড দিন।');
+          showMessage(tr(
+            'আরও শক্তিশালী পাসওয়ার্ড দিন।',
+            'Choose a stronger password.',
+          ));
           break;
         case 'network-request-failed':
-          showMessage('ইন্টারনেট সংযোগ পরীক্ষা করুন।');
+          showMessage(tr(
+            'ইন্টারনেট সংযোগ পরীক্ষা করুন।',
+            'Check your internet connection.',
+          ));
           break;
         default:
-          showMessage(e.message ?? 'অ্যাকাউন্টে সমস্যা হয়েছে।');
+          showMessage(e.message ?? 'Account error.');
       }
     } catch (e) {
       showMessage('সমস্যা হয়েছে: $e');
@@ -532,6 +578,33 @@ class _LoginScreenState extends State<LoginScreen> {
     if (mounted) {
       setState(() => loading = false);
     }
+  }
+
+  Widget buildField(
+    TextEditingController controller,
+    String hint,
+    IconData icon, {
+    bool obscure = false,
+    TextInputType keyboard = TextInputType.text,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 13),
+      child: TextField(
+        controller: controller,
+        obscureText: obscure,
+        keyboardType: keyboard,
+        decoration: InputDecoration(
+          prefixIcon: Icon(icon),
+          hintText: hint,
+          filled: true,
+          fillColor: Colors.white,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(15),
+            borderSide: BorderSide.none,
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -569,25 +642,25 @@ class _LoginScreenState extends State<LoginScreen> {
                 if (registering)
                   buildField(
                     nameController,
-                    'আপনার নাম',
+                    tr('আপনার নাম', 'Your name'),
                     Icons.person,
                   ),
                 buildField(
                   phoneController,
-                  'মোবাইল নম্বর',
+                  tr('মোবাইল নম্বর', 'Mobile number'),
                   Icons.phone,
                   keyboard: TextInputType.phone,
                 ),
                 buildField(
                   passwordController,
-                  'পাসওয়ার্ড',
+                  tr('পাসওয়ার্ড', 'Password'),
                   Icons.lock,
                   obscure: hidePassword,
                 ),
                 if (registering)
                   buildField(
                     confirmController,
-                    'পাসওয়ার্ড আবার লিখুন',
+                    tr('পাসওয়ার্ড আবার লিখুন', 'Confirm password'),
                     Icons.lock_outline,
                     obscure: hidePassword,
                   ),
@@ -599,8 +672,8 @@ class _LoginScreenState extends State<LoginScreen> {
                     },
                     child: Text(
                       hidePassword
-                          ? 'পাসওয়ার্ড দেখুন'
-                          : 'পাসওয়ার্ড লুকান',
+                          ? tr('পাসওয়ার্ড দেখুন', 'Show password')
+                          : tr('পাসওয়ার্ড লুকান', 'Hide password'),
                     ),
                   ),
                 ),
@@ -623,7 +696,9 @@ class _LoginScreenState extends State<LoginScreen> {
                             ),
                           )
                         : Text(
-                            registering ? 'রেজিস্ট্রেশন' : 'লগইন',
+                            registering
+                                ? tr('রেজিস্ট্রেশন', 'Register')
+                                : tr('লগইন', 'Login'),
                           ),
                   ),
                 ),
@@ -638,47 +713,39 @@ class _LoginScreenState extends State<LoginScreen> {
                         },
                   child: Text(
                     registering
-                        ? 'আগে অ্যাকাউন্ট আছে? লগইন করুন'
-                        : 'নতুন অ্যাকাউন্ট খুলুন',
+                        ? tr(
+                            'আগে অ্যাকাউন্ট আছে? লগইন করুন',
+                            'Already registered? Login',
+                          )
+                        : tr(
+                            'নতুন অ্যাকাউন্ট খুলুন',
+                            'Create a new account',
+                          ),
                   ),
                 ),
                 const SizedBox(height: 10),
-                const Text(
-                  'পরীক্ষামূলক সংস্করণ • OTP ছাড়াই',
-                  style: TextStyle(
+                TextButton.icon(
+                  onPressed: () {
+                    changeLanguage(
+                      appLocale.value.languageCode == 'bn' ? 'en' : 'bn',
+                    );
+                  },
+                  icon: const Icon(Icons.language),
+                  label: Text(
+                    appLocale.value.languageCode == 'bn'
+                        ? 'English'
+                        : 'বাংলা',
+                  ),
+                ),
+                Text(
+                  tr('পরীক্ষামূলক সংস্করণ • OTP ছাড়াই', 'Test version • No OTP'),
+                  style: const TextStyle(
                     fontSize: 12,
                     color: Colors.blueGrey,
                   ),
                 ),
               ],
             ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget buildField(
-    TextEditingController controller,
-    String hint,
-    IconData icon, {
-    bool obscure = false,
-    TextInputType keyboard = TextInputType.text,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 13),
-      child: TextField(
-        controller: controller,
-        obscureText: obscure,
-        keyboardType: keyboard,
-        decoration: InputDecoration(
-          prefixIcon: Icon(icon),
-          hintText: hint,
-          filled: true,
-          fillColor: Colors.white,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(15),
-            borderSide: BorderSide.none,
           ),
         ),
       ),
@@ -716,27 +783,75 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
       ),
-      body: pages[selectedTab],
+      body: Column(
+        children: [
+          const NetworkStatusBar(),
+          Expanded(child: pages[selectedTab]),
+        ],
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: selectedTab,
         onDestinationSelected: (index) {
           setState(() => selectedTab = index);
         },
-        destinations: const [
+        destinations: [
           NavigationDestination(
-            icon: Icon(Icons.chat_bubble_outline),
-            label: 'Chats',
+            icon: const Icon(Icons.chat_bubble_outline),
+            label: tr('চ্যাট', 'Chats'),
           ),
           NavigationDestination(
-            icon: Icon(Icons.people_outline),
-            label: 'Contacts',
+            icon: const Icon(Icons.people_outline),
+            label: tr('কন্টাক্ট', 'Contacts'),
           ),
           NavigationDestination(
-            icon: Icon(Icons.person_outline),
-            label: 'Profile',
+            icon: const Icon(Icons.person_outline),
+            label: tr('প্রোফাইল', 'Profile'),
           ),
         ],
       ),
+    );
+  }
+}
+
+class NetworkStatusBar extends StatelessWidget {
+  const NetworkStatusBar({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<List<ConnectivityResult>>(
+      stream: Connectivity().onConnectivityChanged,
+      builder: (context, snapshot) {
+        final results = snapshot.data ?? [ConnectivityResult.none];
+
+        final offline = results.isEmpty ||
+            results.every((result) =>
+                result == ConnectivityResult.none);
+
+        if (!offline) return const SizedBox.shrink();
+
+        return Container(
+          width: double.infinity,
+          color: Colors.orange.shade100,
+          padding: const EdgeInsets.symmetric(
+            vertical: 7,
+            horizontal: 12,
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const Icon(Icons.wifi_off, size: 16),
+              const SizedBox(width: 7),
+              Text(
+                tr(
+                  'অফলাইন — সংযোগ ফিরে এলে সিঙ্ক হবে',
+                  'Offline — changes will sync when connected',
+                ),
+                style: const TextStyle(fontSize: 12),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
@@ -751,22 +866,22 @@ class ChatsPage extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Padding(
-          padding: EdgeInsets.fromLTRB(20, 22, 20, 5),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 22, 20, 5),
           child: Text(
-            'Your messages',
-            style: TextStyle(
+            tr('আপনার মেসেজ', 'Your messages'),
+            style: const TextStyle(
               fontSize: 25,
               fontWeight: FontWeight.bold,
               color: navy,
             ),
           ),
         ),
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 20),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20),
           child: Text(
-            'Stay connected with DUET.',
-            style: TextStyle(color: Colors.blueGrey),
+            tr('DUET-এর সঙ্গে যুক্ত থাকুন।', 'Stay connected with DUET.'),
+            style: const TextStyle(color: Colors.blueGrey),
           ),
         ),
         const SizedBox(height: 15),
@@ -778,8 +893,11 @@ class ChatsPage extends StatelessWidget {
                 .snapshots(),
             builder: (context, snapshot) {
               if (snapshot.hasError) {
-                return const Center(
-                  child: Text('চ্যাট লোড করা যায়নি।'),
+                return Center(
+                  child: Text(tr(
+                    'চ্যাট লোড করা যায়নি।',
+                    'Could not load chats.',
+                  )),
                 );
               }
 
@@ -800,10 +918,11 @@ class ChatsPage extends StatelessWidget {
               });
 
               if (docs.isEmpty) {
-                return const Center(
-                  child: Text(
+                return Center(
+                  child: Text(tr(
                     'এখনো কোনো চ্যাট নেই। Contacts থেকে কাউকে খুঁজুন।',
-                  ),
+                    'No chats yet. Find someone in Contacts.',
+                  )),
                 );
               }
 
@@ -851,7 +970,8 @@ class ChatsPage extends StatelessWidget {
                             ),
                           ),
                           subtitle: Text(
-                            chat['lastMessage'] ?? 'চ্যাট শুরু করুন',
+                            chat['lastMessage'] ??
+                                tr('চ্যাট শুরু করুন', 'Start chatting'),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -899,7 +1019,10 @@ class _ContactsPageState extends State<ContactsPage> {
     if (phone.length != 11 || !phone.startsWith('01')) {
       setState(() {
         foundUser = null;
-        errorText = 'সঠিক ১১ সংখ্যার মোবাইল নম্বর লিখুন।';
+        errorText = tr(
+          'সঠিক ১১ সংখ্যার মোবাইল নম্বর লিখুন।',
+          'Enter a valid 11-digit phone number.',
+        );
       });
       return;
     }
@@ -918,14 +1041,17 @@ class _ContactsPageState extends State<ContactsPage> {
           .get();
 
       if (result.docs.isEmpty) {
-        errorText = 'এই নম্বরে কোনো DUET অ্যাকাউন্ট পাওয়া যায়নি।';
+        errorText = tr(
+          'এই নম্বরে কোনো DUET অ্যাকাউন্ট পাওয়া যায়নি।',
+          'No DUET account found for this number.',
+        );
       } else if (result.docs.first.id == auth.currentUser!.uid) {
-        errorText = 'এটি আপনার নিজের নম্বর।';
+        errorText = tr('এটি আপনার নিজের নম্বর।', 'This is your own number.');
       } else {
         foundUser = result.docs.first.data();
       }
     } catch (e) {
-      errorText = 'খুঁজতে সমস্যা হয়েছে: $e';
+      errorText = tr('খুঁজতে সমস্যা হয়েছে: $e', 'Search failed: $e');
     }
 
     if (mounted) {
@@ -940,9 +1066,9 @@ class _ContactsPageState extends State<ContactsPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'Find people',
-            style: TextStyle(
+          Text(
+            tr('মানুষ খুঁজুন', 'Find people'),
+            style: const TextStyle(
               fontSize: 24,
               color: navy,
               fontWeight: FontWeight.bold,
@@ -953,7 +1079,7 @@ class _ContactsPageState extends State<ContactsPage> {
             controller: phoneController,
             keyboardType: TextInputType.phone,
             decoration: InputDecoration(
-              hintText: 'মোবাইল নম্বর লিখুন',
+              hintText: tr('মোবাইল নম্বর লিখুন', 'Enter mobile number'),
               filled: true,
               fillColor: Colors.white,
               suffixIcon: IconButton(
@@ -1012,6 +1138,7 @@ Future<void> openChatRoom(
   try {
     await db.collection('chats').doc(id).set({
       'participants': members,
+      'createdAt': FieldValue.serverTimestamp(),
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
 
@@ -1056,13 +1183,14 @@ class _ChatRoomState extends State<ChatRoom> {
   final controller = TextEditingController();
   final scrollController = ScrollController();
 
-  bool sending = false;
   bool isNearBottom = true;
   bool firstSnapshotLoaded = false;
+  bool statusUpdateRunning = false;
 
   int newMessagesCount = 0;
 
   final Set<String> knownMessageIds = {};
+  final Set<String> selectedMessageIds = {};
 
   CollectionReference<Map<String, dynamic>> get messages {
     return db
@@ -1071,13 +1199,32 @@ class _ChatRoomState extends State<ChatRoom> {
         .collection('messages');
   }
 
+  String get uid => auth.currentUser!.uid;
+
+  void showMessage(String text) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(text)),
+    );
+  }
+
+  bool isDeletedForMe(Map<String, dynamic> data) {
+    final deletedFor = List<String>.from(data['deletedFor'] ?? []);
+    return deletedFor.contains(uid);
+  }
+
+  bool isDeletedForEveryone(Map<String, dynamic> data) {
+    return data['deletedForEveryone'] == true;
+  }
+
   void scrollToBottom({bool clearCount = true}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !scrollController.hasClients) return;
 
       scrollController.animateTo(
         scrollController.position.maxScrollExtent,
-        duration: const Duration(milliseconds: 300),
+        duration: const Duration(milliseconds: 250),
         curve: Curves.easeOut,
       );
 
@@ -1091,13 +1238,10 @@ class _ChatRoomState extends State<ChatRoom> {
     if (!scrollController.hasClients) return;
 
     final position = scrollController.position;
-
     final nearBottom =
         position.maxScrollExtent - position.pixels < 150;
 
-    if (nearBottom != isNearBottom) {
-      isNearBottom = nearBottom;
-    }
+    isNearBottom = nearBottom;
 
     if (nearBottom && newMessagesCount > 0 && mounted) {
       setState(() => newMessagesCount = 0);
@@ -1114,10 +1258,7 @@ class _ChatRoomState extends State<ChatRoom> {
         knownMessageIds.add(doc.id);
       }
 
-      if (docs.isNotEmpty) {
-        scrollToBottom();
-      }
-
+      if (docs.isNotEmpty) scrollToBottom();
       return;
     }
 
@@ -1131,8 +1272,6 @@ class _ChatRoomState extends State<ChatRoom> {
       knownMessageIds.add(doc.id);
     }
 
-    final uid = auth.currentUser!.uid;
-
     final ownNewMessage = newDocs.any(
       (doc) => doc.data()['senderId'] == uid,
     );
@@ -1143,31 +1282,68 @@ class _ChatRoomState extends State<ChatRoom> {
 
     if (isNearBottom || ownNewMessage) {
       scrollToBottom();
-    } else if (incomingCount > 0) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-
-        setState(() {
-          newMessagesCount += incomingCount;
-        });
+    } else if (incomingCount > 0 && mounted) {
+      setState(() {
+        newMessagesCount += incomingCount;
       });
+    }
+  }
+
+  Future<void> updateMessageStatus(
+    QuerySnapshot<Map<String, dynamic>> snapshot,
+  ) async {
+    if (statusUpdateRunning) return;
+
+    statusUpdateRunning = true;
+
+    try {
+      final batch = db.batch();
+      bool hasChanges = false;
+
+      for (final doc in snapshot.docs) {
+        final data = doc.data();
+
+        if (data['senderId'] == uid ||
+            data['deletedForEveryone'] == true) {
+          continue;
+        }
+
+        final delivered =
+            List<String>.from(data['deliveredTo'] ?? []);
+
+        final readBy =
+            List<String>.from(data['readBy'] ?? []);
+
+        if (!delivered.contains(uid) || !readBy.contains(uid)) {
+          batch.update(doc.reference, {
+            'deliveredTo': FieldValue.arrayUnion([uid]),
+            'readBy': FieldValue.arrayUnion([uid]),
+          });
+
+          hasChanges = true;
+        }
+      }
+
+      if (hasChanges) {
+        await batch.commit();
+      }
+    } catch (e) {
+      debugPrint('Message status update failed: $e');
+    } finally {
+      statusUpdateRunning = false;
     }
   }
 
   Future<void> sendMessage() async {
     final text = controller.text.trim();
+    if (text.isEmpty) return;
 
-    if (text.isEmpty || sending) return;
-
-    setState(() => sending = true);
     controller.clear();
 
     try {
-      final uid = auth.currentUser!.uid;
       final members = [uid, widget.otherUid]..sort();
-
-      final batch = db.batch();
       final messageRef = messages.doc();
+      final batch = db.batch();
 
       batch.set(messageRef, {
         'senderId': uid,
@@ -1175,6 +1351,8 @@ class _ChatRoomState extends State<ChatRoom> {
         'createdAt': FieldValue.serverTimestamp(),
         'deliveredTo': [uid],
         'readBy': [uid],
+        'deletedFor': <String>[],
+        'deletedForEveryone': false,
       });
 
       batch.set(
@@ -1187,66 +1365,444 @@ class _ChatRoomState extends State<ChatRoom> {
         SetOptions(merge: true),
       );
 
-      await batch.commit();
-
-      // Notification request is separate from message sending.
-      // A Worker failure will not undo the Firestore message.
+      // Firestore local cache-এ লেখা আগে দেখা যেতে পারে।
+      // Server acknowledgement এলে Worker notification পাঠানো হবে।
       unawaited(
-        sendWorkerNotification(
-          chatId: widget.chatId,
-          messageId: messageRef.id,
-        ),
+        batch.commit().then((_) {
+          return sendWorkerNotification(
+            chatId: widget.chatId,
+            messageId: messageRef.id,
+          );
+        }).catchError((Object error) {
+          debugPrint('Message sync failed: $error');
+        }),
       );
+
+      scrollToBottom();
     } catch (e) {
       controller.text = text;
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('মেসেজ পাঠানো যায়নি: $e')),
-        );
-      }
-    }
-
-    if (mounted) {
-      setState(() => sending = false);
+      showMessage('মেসেজ পাঠানো যায়নি: $e');
     }
   }
 
-  Future<void> updateMessageStatus(
-    QuerySnapshot<Map<String, dynamic>> snapshot,
+  Future<void> copyMessage(String text) async {
+    if (text.isEmpty) return;
+
+    await Clipboard.setData(ClipboardData(text: text));
+
+    showMessage(tr('মেসেজ কপি হয়েছে।', 'Message copied.'));
+  }
+
+  Future<void> editMessage(
+    QueryDocumentSnapshot<Map<String, dynamic>> doc,
   ) async {
-    final uid = auth.currentUser!.uid;
-    final batch = db.batch();
-    bool hasChanges = false;
+    final data = doc.data();
 
-    for (final doc in snapshot.docs) {
-      final data = doc.data();
-
-      if (data['senderId'] == uid) continue;
-
-      final delivered =
-          List<String>.from(data['deliveredTo'] ?? []);
-
-      final readBy =
-          List<String>.from(data['readBy'] ?? []);
-
-      if (!delivered.contains(uid) || !readBy.contains(uid)) {
-        batch.update(doc.reference, {
-          'deliveredTo': FieldValue.arrayUnion([uid]),
-          'readBy': FieldValue.arrayUnion([uid]),
-        });
-
-        hasChanges = true;
-      }
+    if (data['senderId'] != uid ||
+        data['deletedForEveryone'] == true) {
+      return;
     }
 
-    if (hasChanges) {
-      try {
+    final createdAt = data['createdAt'] as Timestamp?;
+
+    if (createdAt == null ||
+        DateTime.now().difference(createdAt.toDate()) >
+            const Duration(hours: 1)) {
+      showMessage(tr(
+        '১ ঘণ্টার পর মেসেজ Edit করা যাবে না।',
+        'Messages can only be edited within 1 hour.',
+      ));
+      return;
+    }
+
+    final editController = TextEditingController(
+      text: data['text'] ?? '',
+    );
+
+    final editedText = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: Text(tr('মেসেজ Edit', 'Edit message')),
+          content: TextField(
+            controller: editController,
+            autofocus: true,
+            maxLines: 5,
+            decoration: InputDecoration(
+              hintText: tr('মেসেজ লিখুন', 'Enter message'),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(tr('বাতিল', 'Cancel')),
+            ),
+            FilledButton(
+              onPressed: () {
+                Navigator.pop(
+                  dialogContext,
+                  editController.text.trim(),
+                );
+              },
+              child: Text(tr('সেভ', 'Save')),
+            ),
+          ],
+        );
+      },
+    );
+
+    editController.dispose();
+
+    if (editedText == null || editedText.isEmpty) return;
+
+    try {
+      await doc.reference.update({
+        'text': editedText,
+        'isEdited': true,
+        'editedAt': FieldValue.serverTimestamp(),
+      });
+
+      showMessage(tr('মেসেজ আপডেট হয়েছে।', 'Message updated.'));
+    } catch (e) {
+      showMessage('Edit failed: $e');
+    }
+  }
+
+  Future<void> deleteForMe(
+    List<QueryDocumentSnapshot<Map<String, dynamic>>> docs,
+  ) async {
+    if (docs.isEmpty) return;
+
+    try {
+      // Firestore batch-এর সীমা এড়াতে 400টি করে আপডেট।
+      for (var start = 0; start < docs.length; start += 400) {
+        final end = (start + 400 < docs.length)
+            ? start + 400
+            : docs.length;
+
+        final batch = db.batch();
+
+        for (final doc in docs.sublist(start, end)) {
+          batch.update(doc.reference, {
+            'deletedFor': FieldValue.arrayUnion([uid]),
+          });
+        }
+
         await batch.commit();
-      } catch (e) {
-        debugPrint('Message status update failed: $e');
       }
+
+      if (mounted) {
+        setState(() => selectedMessageIds.clear());
+      }
+
+      showMessage(tr(
+        'আপনার চ্যাট থেকে মেসেজ মুছে দেওয়া হয়েছে।',
+        'Messages removed from your chat.',
+      ));
+    } catch (e) {
+      showMessage('Delete failed: $e');
     }
+  }
+
+  Future<void> deleteForEveryone(
+    QueryDocumentSnapshot<Map<String, dynamic>> doc,
+  ) async {
+    final data = doc.data();
+
+    if (data['senderId'] != uid) {
+      showMessage(tr(
+        'শুধু নিজের মেসেজ সবার জন্য মুছতে পারবেন।',
+        'You can only delete your own messages for everyone.',
+      ));
+      return;
+    }
+
+    if (data['deletedForEveryone'] == true) return;
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: Text(tr('সবার জন্য Delete?', 'Delete for everyone?')),
+          content: Text(tr(
+            'এই মেসেজটি দুইজনের চ্যাট থেকেই মুছে যাবে।',
+            'This message will be removed from both chats.',
+          )),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: Text(tr('বাতিল', 'Cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: Text(tr('Delete', 'Delete')),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirm != true) return;
+
+    try {
+      await doc.reference.update({
+        'text': '',
+        'deletedForEveryone': true,
+        'deletedAt': FieldValue.serverTimestamp(),
+      });
+
+      showMessage(tr(
+        'সবার জন্য মেসেজ মুছে দেওয়া হয়েছে।',
+        'Message deleted for everyone.',
+      ));
+    } catch (e) {
+      showMessage('Delete failed: $e');
+    }
+  }
+
+  Future<void> showMessageActions(
+    QueryDocumentSnapshot<Map<String, dynamic>> doc,
+  ) async {
+    final data = doc.data();
+    final mine = data['senderId'] == uid;
+    final deleted = isDeletedForEveryone(data);
+    final text = data['text']?.toString() ?? '';
+
+    final createdAt = data['createdAt'] as Timestamp?;
+    final canEdit = mine &&
+        !deleted &&
+        createdAt != null &&
+        DateTime.now().difference(createdAt.toDate()) <=
+            const Duration(hours: 1);
+
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (!deleted && text.isNotEmpty)
+                ListTile(
+                  leading: const Icon(Icons.copy),
+                  title: Text(tr('Copy', 'Copy')),
+                  onTap: () => Navigator.pop(sheetContext, 'copy'),
+                ),
+              if (canEdit)
+                ListTile(
+                  leading: const Icon(Icons.edit),
+                  title: Text(tr('Edit', 'Edit')),
+                  onTap: () => Navigator.pop(sheetContext, 'edit'),
+                ),
+              ListTile(
+                leading: const Icon(Icons.check_circle_outline),
+                title: Text(tr('Select', 'Select')),
+                onTap: () => Navigator.pop(sheetContext, 'select'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline),
+                title: Text(tr('Delete for me', 'Delete for me')),
+                onTap: () => Navigator.pop(sheetContext, 'deleteMe'),
+              ),
+              if (mine && !deleted)
+                ListTile(
+                  leading: const Icon(
+                    Icons.delete_forever,
+                    color: Colors.red,
+                  ),
+                  title: Text(
+                    tr('Delete for everyone', 'Delete for everyone'),
+                    style: const TextStyle(color: Colors.red),
+                  ),
+                  onTap: () =>
+                      Navigator.pop(sheetContext, 'deleteEveryone'),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+
+    if (!mounted || action == null) return;
+
+    switch (action) {
+      case 'copy':
+        await copyMessage(text);
+        break;
+      case 'edit':
+        await editMessage(doc);
+        break;
+      case 'select':
+        setState(() {
+          selectedMessageIds.add(doc.id);
+        });
+        break;
+      case 'deleteMe':
+        await deleteForMe([doc]);
+        break;
+      case 'deleteEveryone':
+        await deleteForEveryone(doc);
+        break;
+    }
+  }
+
+  Future<void> deleteSelected(
+    List<QueryDocumentSnapshot<Map<String, dynamic>>> docs,
+  ) async {
+    final selected = docs
+        .where((doc) => selectedMessageIds.contains(doc.id))
+        .toList();
+
+    if (selected.isEmpty) return;
+
+    await deleteForMe(selected);
+  }
+
+  Widget buildMessageBubble(
+    QueryDocumentSnapshot<Map<String, dynamic>> doc,
+  ) {
+    final data = doc.data();
+
+    if (isDeletedForMe(data)) {
+      return const SizedBox.shrink();
+    }
+
+    final mine = data['senderId'] == uid;
+    final deleted = isDeletedForEveryone(data);
+    final text = data['text']?.toString() ?? '';
+
+    final delivered =
+        List<String>.from(data['deliveredTo'] ?? []);
+
+    final readBy =
+        List<String>.from(data['readBy'] ?? []);
+
+    final seen = readBy.contains(widget.otherUid);
+    final received = delivered.contains(widget.otherUid);
+
+    final timestamp = data['createdAt'] as Timestamp?;
+    final selected = selectedMessageIds.contains(doc.id);
+
+    return Align(
+      alignment: mine
+          ? Alignment.centerRight
+          : Alignment.centerLeft,
+      child: GestureDetector(
+        onTap: () {
+          if (selectedMessageIds.isNotEmpty) {
+            setState(() {
+              if (selected) {
+                selectedMessageIds.remove(doc.id);
+              } else {
+                selectedMessageIds.add(doc.id);
+              }
+            });
+          } else if (!deleted) {
+            copyMessage(text);
+          }
+        },
+        onLongPress: () {
+          if (selectedMessageIds.isNotEmpty) {
+            setState(() {
+              selectedMessageIds.add(doc.id);
+            });
+          } else {
+            showMessageActions(doc);
+          }
+        },
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 290),
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.all(13),
+          decoration: BoxDecoration(
+            color: selected
+                ? Colors.orange.shade100
+                : mine
+                    ? blue
+                    : Colors.white,
+            borderRadius: BorderRadius.circular(17),
+            border: selected
+                ? Border.all(color: Colors.orange, width: 2)
+                : null,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              if (deleted)
+                Text(
+                  tr('এই মেসেজটি মুছে ফেলা হয়েছে',
+                      'This message was deleted'),
+                  style: TextStyle(
+                    color: mine ? Colors.white70 : Colors.blueGrey,
+                    fontStyle: FontStyle.italic,
+                  ),
+                )
+              else
+                Text(
+                  text,
+                  style: TextStyle(
+                    color: mine ? Colors.white : navy,
+                    fontSize: 15,
+                  ),
+                ),
+              const SizedBox(height: 5),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (data['isEdited'] == true && !deleted) ...[
+                    Text(
+                      tr('Edited', 'Edited'),
+                      style: TextStyle(
+                        color: mine ? Colors.white70 : Colors.blueGrey,
+                        fontSize: 10,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                  ],
+                  Text(
+                    formatTime(timestamp),
+                    style: TextStyle(
+                      color: mine ? Colors.white70 : Colors.blueGrey,
+                      fontSize: 10,
+                    ),
+                  ),
+                  if (mine && !deleted) ...[
+                    const SizedBox(width: 5),
+                    Icon(
+                      seen
+                          ? Icons.done_all
+                          : received
+                              ? Icons.done_all
+                              : Icons.check,
+                      size: 15,
+                      color: seen
+                          ? Colors.lightBlueAccent
+                          : Colors.white70,
+                    ),
+                  ],
+                ],
+              ),
+              if (mine && seen && !deleted)
+                const Text(
+                  'Seen',
+                  style: TextStyle(
+                    color: Colors.lightBlueAccent,
+                    fontSize: 10,
+                  ),
+                ),
+              if (doc.metadata.hasPendingWrites)
+                Text(
+                  tr('Pending', 'Pending'),
+                  style: TextStyle(
+                    color: mine ? Colors.white70 : Colors.orange,
+                    fontSize: 10,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -1265,39 +1821,62 @@ class _ChatRoomState extends State<ChatRoom> {
 
   @override
   Widget build(BuildContext context) {
-    final uid = auth.currentUser!.uid;
-
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.white,
-        title: Row(
-          children: [
-            const CircleAvatar(
-              backgroundColor: pale,
-              child: Icon(Icons.person, color: blue),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                widget.otherName,
-                style: const TextStyle(
-                  color: navy,
-                  fontSize: 17,
-                ),
+        leading: selectedMessageIds.isNotEmpty
+            ? IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () {
+                  setState(() => selectedMessageIds.clear());
+                },
+              )
+            : null,
+        title: selectedMessageIds.isNotEmpty
+            ? Text('${selectedMessageIds.length} selected')
+            : Row(
+                children: [
+                  const CircleAvatar(
+                    backgroundColor: pale,
+                    child: Icon(Icons.person, color: blue),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      widget.otherName,
+                      style: const TextStyle(
+                        color: navy,
+                        fontSize: 17,
+                      ),
+                    ),
+                  ),
+                ],
               ),
+        actions: [
+          if (selectedMessageIds.isNotEmpty)
+            IconButton(
+              tooltip: tr('Delete for me', 'Delete for me'),
+              icon: const Icon(Icons.delete_outline),
+              onPressed: () async {
+                final snapshot = await messages.get();
+                await deleteSelected(snapshot.docs);
+              },
             ),
-          ],
-        ),
+        ],
       ),
       body: Column(
         children: [
+          const NetworkStatusBar(),
           Expanded(
             child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
               stream: messages.orderBy('createdAt').snapshots(),
               builder: (context, snapshot) {
                 if (snapshot.hasError) {
-                  return const Center(
-                    child: Text('মেসেজ লোড করা যায়নি।'),
+                  return Center(
+                    child: Text(tr(
+                      'মেসেজ লোড করা যায়নি।',
+                      'Could not load messages.',
+                    )),
                   );
                 }
 
@@ -1309,14 +1888,28 @@ class _ChatRoomState extends State<ChatRoom> {
 
                 final docs = snapshot.data!.docs;
 
-                processNewMessages(docs);
-                updateMessageStatus(snapshot.data!);
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted) return;
 
-                if (docs.isEmpty) {
-                  return const Center(
+                  processNewMessages(docs);
+
+                  if (mounted) {
+                    updateMessageStatus(snapshot.data!);
+                  }
+                });
+
+                final visibleDocs = docs.where((doc) {
+                  return !isDeletedForMe(doc.data());
+                }).toList();
+
+                if (visibleDocs.isEmpty) {
+                  return Center(
                     child: Text(
-                      'Start a conversation',
-                      style: TextStyle(color: Colors.blueGrey),
+                      tr(
+                        'কথোপকথন শুরু করুন',
+                        'Start a conversation',
+                      ),
+                      style: const TextStyle(color: Colors.blueGrey),
                     ),
                   );
                 }
@@ -1326,93 +1919,9 @@ class _ChatRoomState extends State<ChatRoom> {
                     ListView.builder(
                       controller: scrollController,
                       padding: const EdgeInsets.all(15),
-                      itemCount: docs.length,
+                      itemCount: visibleDocs.length,
                       itemBuilder: (context, index) {
-                        final data = docs[index].data();
-                        final mine = data['senderId'] == uid;
-
-                        final delivered =
-                            List<String>.from(
-                          data['deliveredTo'] ?? [],
-                        );
-
-                        final readBy =
-                            List<String>.from(
-                          data['readBy'] ?? [],
-                        );
-
-                        final seen = readBy.contains(widget.otherUid);
-                        final received =
-                            delivered.contains(widget.otherUid);
-
-                        final timestamp =
-                            data['createdAt'] as Timestamp?;
-
-                        return Align(
-                          alignment: mine
-                              ? Alignment.centerRight
-                              : Alignment.centerLeft,
-                          child: Container(
-                            constraints: const BoxConstraints(
-                              maxWidth: 290,
-                            ),
-                            margin: const EdgeInsets.only(bottom: 10),
-                            padding: const EdgeInsets.all(13),
-                            decoration: BoxDecoration(
-                              color: mine ? blue : Colors.white,
-                              borderRadius: BorderRadius.circular(17),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: [
-                                Text(
-                                  data['text'] ?? '',
-                                  style: TextStyle(
-                                    color: mine ? Colors.white : navy,
-                                    fontSize: 15,
-                                  ),
-                                ),
-                                const SizedBox(height: 5),
-                                Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      formatTime(timestamp),
-                                      style: TextStyle(
-                                        color: mine
-                                            ? Colors.white70
-                                            : Colors.blueGrey,
-                                        fontSize: 10,
-                                      ),
-                                    ),
-                                    if (mine) ...[
-                                      const SizedBox(width: 5),
-                                      Icon(
-                                        seen
-                                            ? Icons.done_all
-                                            : received
-                                                ? Icons.done_all
-                                                : Icons.check,
-                                        size: 15,
-                                        color: seen
-                                            ? Colors.lightBlueAccent
-                                            : Colors.white70,
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                                if (mine && seen)
-                                  const Text(
-                                    'Seen',
-                                    style: TextStyle(
-                                      color: Colors.lightBlueAccent,
-                                      fontSize: 10,
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        );
+                        return buildMessageBubble(visibleDocs[index]);
                       },
                     ),
                     if (newMessagesCount > 0)
@@ -1427,13 +1936,10 @@ class _ChatRoomState extends State<ChatRoom> {
                               foregroundColor: Colors.white,
                               elevation: 5,
                             ),
-                            onPressed: () {
-                              scrollToBottom();
-                            },
+                            onPressed: () => scrollToBottom(),
                             icon: const Icon(Icons.arrow_downward),
                             label: Text(
-                              '$newMessagesCount New '
-                              '${newMessagesCount == 1 ? 'Message' : 'Messages'}',
+                              '$newMessagesCount ${tr('নতুন মেসেজ', 'New messages')}',
                             ),
                           ),
                         ),
@@ -1456,7 +1962,10 @@ class _ChatRoomState extends State<ChatRoom> {
                       textInputAction: TextInputAction.send,
                       onSubmitted: (_) => sendMessage(),
                       decoration: InputDecoration(
-                        hintText: 'Write a message...',
+                        hintText: tr(
+                          'মেসেজ লিখুন...',
+                          'Write a message...',
+                        ),
                         filled: true,
                         fillColor: Colors.white,
                         contentPadding: const EdgeInsets.symmetric(
@@ -1475,7 +1984,7 @@ class _ChatRoomState extends State<ChatRoom> {
                     radius: 24,
                     backgroundColor: blue,
                     child: IconButton(
-                      onPressed: sending ? null : sendMessage,
+                      onPressed: sendMessage,
                       icon: const Icon(
                         Icons.send_rounded,
                         color: Colors.white,
@@ -1505,34 +2014,69 @@ class ProfilePage extends StatelessWidget {
         final user = snapshot.data?.data();
 
         return Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const CircleAvatar(
-                radius: 40,
-                backgroundColor: pale,
-                child: Icon(Icons.person, size: 42, color: blue),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                user?['name'] ?? 'DUET User',
-                style: const TextStyle(
-                  fontSize: 22,
-                  color: navy,
-                  fontWeight: FontWeight.bold,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const CircleAvatar(
+                  radius: 40,
+                  backgroundColor: pale,
+                  child: Icon(Icons.person, size: 42, color: blue),
                 ),
-              ),
-              Text(user?['phone'] ?? ''),
-              const SizedBox(height: 20),
-              FilledButton.icon(
-                onPressed: () async {
-                  await removeCurrentFcmToken();
-                  await auth.signOut();
-                },
-                icon: const Icon(Icons.logout),
-                label: const Text('লগআউট'),
-              ),
-            ],
+                const SizedBox(height: 12),
+                Text(
+                  user?['name'] ?? 'DUET User',
+                  style: const TextStyle(
+                    fontSize: 22,
+                    color: navy,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                Text(user?['phone'] ?? ''),
+                const SizedBox(height: 25),
+                Card(
+                  color: Colors.white,
+                  child: ListTile(
+                    leading: const Icon(Icons.language, color: blue),
+                    title: Text(tr('অ্যাপের ভাষা', 'App language')),
+                    subtitle: Text(
+                      appLocale.value.languageCode == 'bn'
+                          ? 'বাংলা'
+                          : 'English',
+                    ),
+                    trailing: DropdownButton<String>(
+                      value: appLocale.value.languageCode,
+                      underline: const SizedBox.shrink(),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'bn',
+                          child: Text('বাংলা'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'en',
+                          child: Text('English'),
+                        ),
+                      ],
+                      onChanged: (value) {
+                        if (value != null) {
+                          changeLanguage(value);
+                        }
+                      },
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 15),
+                FilledButton.icon(
+                  onPressed: () async {
+                    await removeCurrentFcmToken();
+                    await auth.signOut();
+                  },
+                  icon: const Icon(Icons.logout),
+                  label: Text(tr('লগআউট', 'Logout')),
+                ),
+              ],
+            ),
           ),
         );
       },
