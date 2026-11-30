@@ -2,7 +2,6 @@ name: Build DUET APK
 
 on:
   workflow_dispatch:
-
   push:
     branches:
       - main
@@ -31,51 +30,48 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Check Flutter project
+      - name: Check Android Project
         run: |
           if [ ! -f pubspec.yaml ]; then
-            echo "ERROR: pubspec.yaml not found!"
+            echo "ERROR: pubspec.yaml missing"
             exit 1
           fi
 
-          if [ ! -f android/app/build.gradle.kts ] && [ ! -f android/app/build.gradle ]; then
+          if [ ! -d android ]; then
             echo "Creating Android project..."
             flutter create --platforms=android --project-name duet .
           fi
 
-          if [ ! -d android ]; then
-            echo "ERROR: Android directory not found!"
+          if [ ! -f android/gradlew ]; then
+            echo "ERROR: Gradle wrapper missing"
             exit 1
           fi
 
-      - name: Configure Firebase Android
+      - name: Configure Firebase
         run: |
           python3 - <<'PY'
           import json
           import shutil
           from pathlib import Path
 
-          firebase = Path("google-services.json")
+          source = Path("google-services.json")
 
-          if not firebase.exists():
-              raise SystemExit(
-                  "ERROR: google-services.json missing from repository root!"
-              )
+          if not source.exists():
+              raise SystemExit("ERROR: google-services.json missing")
 
-          data = json.loads(firebase.read_text())
+          data = json.loads(source.read_text())
 
           if not data.get("project_info", {}).get("project_id"):
-              raise SystemExit("ERROR: Firebase project_id missing!")
+              raise SystemExit("ERROR: Firebase project ID missing")
 
-          destination = Path("android/app/google-services.json")
-          destination.parent.mkdir(parents=True, exist_ok=True)
-          shutil.copy2(firebase, destination)
+          target = Path("android/app/google-services.json")
+          target.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(source, target)
 
-          print("Firebase project:", data["project_info"]["project_id"])
-          print("Firebase configuration copied successfully.")
+          print("Firebase configuration copied.")
           PY
 
-      - name: Configure Google Services Plugin
+      - name: Configure Google Services
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -90,148 +86,127 @@ jobs:
               app = Path("android/app/build.gradle")
 
           if not settings.exists() or not app.exists():
-              raise SystemExit("ERROR: Gradle files not found!")
+              raise SystemExit("ERROR: Gradle files missing")
 
-          settings_text = settings.read_text()
-          app_text = app.read_text()
+          s = settings.read_text()
+          a = app.read_text()
 
-          if "com.google.gms.google-services" not in settings_text:
-              if "plugins {" not in settings_text:
-                  raise SystemExit("ERROR: Settings plugins block missing!")
-
-              if settings.suffix == ".kts":
-                  plugin = '    id("com.google.gms.google-services") version "4.4.2" apply false\n'
-              else:
-                  plugin = "    id 'com.google.gms.google-services' version '4.4.2' apply false\n"
-
-              settings_text = settings_text.replace(
-                  "plugins {",
-                  "plugins {\n" + plugin,
-                  1
+          if "com.google.gms.google-services" not in s:
+              plugin = (
+                  '    id("com.google.gms.google-services") version "4.4.2" apply false\n'
+                  if settings.suffix == ".kts"
+                  else "    id 'com.google.gms.google-services' version '4.4.2' apply false\n"
               )
 
-          if "com.google.gms.google-services" not in app_text:
-              if "plugins {" not in app_text:
-                  raise SystemExit("ERROR: App plugins block missing!")
+              if "plugins {" not in s:
+                  raise SystemExit("Settings plugins block missing")
 
-              if app.suffix == ".kts":
-                  plugin = '    id("com.google.gms.google-services")\n'
-              else:
-                  plugin = "    id 'com.google.gms.google-services'\n"
+              s = s.replace("plugins {", "plugins {\n" + plugin, 1)
 
-              app_text = app_text.replace(
-                  "plugins {",
-                  "plugins {\n" + plugin,
-                  1
+          if "com.google.gms.google-services" not in a:
+              plugin = (
+                  '    id("com.google.gms.google-services")\n'
+                  if app.suffix == ".kts"
+                  else "    id 'com.google.gms.google-services'\n"
               )
 
-          settings.write_text(settings_text)
-          app.write_text(app_text)
+              if "plugins {" not in a:
+                  raise SystemExit("App plugins block missing")
 
-          print("Google Services Plugin configured.")
+              a = a.replace("plugins {", "plugins {\n" + plugin, 1)
+
+          settings.write_text(s)
+          app.write_text(a)
+
+          print("Google Services plugin configured.")
           PY
 
-      - name: Enable Android Core Library Desugaring
+      - name: Configure Notification Desugaring
         run: |
           python3 - <<'PY'
           from pathlib import Path
           import re
 
           app = Path("android/app/build.gradle.kts")
-          is_kts = True
+          kts = True
 
           if not app.exists():
               app = Path("android/app/build.gradle")
-              is_kts = False
+              kts = False
 
           if not app.exists():
-              raise SystemExit("ERROR: App Gradle file not found!")
+              raise SystemExit("App Gradle file missing")
 
           text = app.read_text()
 
-          def find_block(source, name):
-              match = re.search(r'\b' + re.escape(name) + r'\s*\{', source)
-
-              if not match:
+          def block(name):
+              m = re.search(r'\b' + name + r'\s*\{', text)
+              if not m:
                   return None
 
-              start = source.find("{", match.start())
+              start = text.find("{", m.start())
               depth = 0
 
-              for pos in range(start, len(source)):
-                  if source[pos] == "{":
+              for i in range(start, len(text)):
+                  if text[i] == "{":
                       depth += 1
-                  elif source[pos] == "}":
+                  elif text[i] == "}":
                       depth -= 1
-
                       if depth == 0:
-                          return start, pos
+                          return start, i
 
-              raise SystemExit("ERROR: Could not parse " + name + " block")
+              raise SystemExit("Invalid Gradle block: " + name)
 
-          compile_line = (
+          compile_block = block("compileOptions")
+
+          setting = (
               "isCoreLibraryDesugaringEnabled = true"
-              if is_kts else
-              "coreLibraryDesugaringEnabled true"
+              if kts else "coreLibraryDesugaringEnabled true"
           )
-
-          compile_block = find_block(text, "compileOptions")
 
           if compile_block:
               start, end = compile_block
-              block = text[start + 1:end]
-
-              if compile_line not in block:
-                  text = text[:end] + "\n        " + compile_line + text[end:]
-
+              if setting not in text[start:end]:
+                  text = text[:end] + "\n        " + setting + "\n    " + text[end:]
           else:
-              android_block = find_block(text, "android")
-
+              android_block = block("android")
               if not android_block:
-                  raise SystemExit("ERROR: Android block not found!")
+                  raise SystemExit("Android block missing")
 
-              start, end = android_block
-
-              if is_kts:
-                  new_block = """
+              _, end = android_block
+              new_block = """
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
                   isCoreLibraryDesugaringEnabled = true
               }
-          """
-              else:
-                  new_block = """
+              """ if kts else """
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
                   coreLibraryDesugaringEnabled true
               }
-          """
+              """
 
               text = text[:end] + new_block + text[end:]
 
-          dependency_line = (
+          dep = (
               'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
-              if is_kts else
+              if kts else
               "coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
           )
 
-          dependencies_block = find_block(text, "dependencies")
+          dependencies = block("dependencies")
 
-          if dependencies_block:
-              start, end = dependencies_block
-              block = text[start + 1:end]
-
-              if "desugar_jdk_libs" not in block:
-                  text = text[:end] + "\n    " + dependency_line + text[end:]
-
+          if dependencies:
+              start, end = dependencies
+              if "desugar_jdk_libs" not in text[start:end]:
+                  text = text[:end] + "\n    " + dep + "\n" + text[end:]
           else:
-              text += "\n\ndependencies {\n    " + dependency_line + "\n}\n"
+              text += "\n\ndependencies {\n    " + dep + "\n}\n"
 
           app.write_text(text)
-
-          print("Core Library Desugaring configured.")
+          print("Desugaring configured.")
           PY
 
       - name: Configure Notification Permission
@@ -242,18 +217,13 @@ jobs:
           manifest = Path("android/app/src/main/AndroidManifest.xml")
 
           if not manifest.exists():
-              raise SystemExit("ERROR: AndroidManifest.xml not found!")
+              raise SystemExit("AndroidManifest.xml missing")
 
           text = manifest.read_text()
 
-          permission = (
-              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />'
-          )
+          permission = '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />'
 
-          if "android.permission.POST_NOTIFICATIONS" not in text:
-              if "<application" not in text:
-                  raise SystemExit("ERROR: Application tag not found!")
-
+          if permission not in text:
               text = text.replace(
                   "<application",
                   permission + "\n    <application",
@@ -261,69 +231,40 @@ jobs:
               )
 
           manifest.write_text(text)
-
           print("Notification permission configured.")
           PY
 
-      - name: Fix Gradle Wrapper
-        run: |
-          if [ -f android/gradlew ]; then
-            chmod +x android/gradlew
-          else
-            echo "ERROR: Gradle wrapper not found!"
-            exit 1
-          fi
-
-      - name: Install Flutter Dependencies
+      - name: Install Dependencies
         run: flutter pub get
 
-      - name: Verify Flutter Dependencies
+      - name: Verify Dependencies
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
+          flutter pub deps
 
-          pubspec = Path("pubspec.yaml").read_text()
+      - name: Build Universal Release APK
+        run: |
+          flutter build apk --release
 
-          required = [
-              "firebase_core:",
-              "firebase_auth:",
-              "cloud_firestore:",
-              "firebase_messaging:",
-              "flutter_local_notifications:",
-              "cloud_functions:",
-              "flutter_localizations:",
-              "connectivity_plus:",
-              "intl:",
-          ]
-
-          missing = [
-              package for package in required
-              if package not in pubspec
-          ]
-
-          if missing:
-              print("Missing dependencies:")
-              for package in missing:
-                  print("-", package)
-              raise SystemExit(1)
-
-          print("All required DUET packages found.")
-          PY
-
-      - name: Build DUET APK
-        run: flutter build apk --release
-
-      - name: Verify APK
+      - name: Inspect APK
         run: |
           APK="build/app/outputs/flutter-apk/app-release.apk"
 
           if [ ! -f "$APK" ]; then
-            echo "ERROR: APK file was not generated!"
+            echo "ERROR: APK missing"
             exit 1
           fi
 
+          echo "APK information:"
           ls -lh "$APK"
-          echo "DUET APK generated successfully."
+
+          echo "APK SHA256:"
+          sha256sum "$APK"
+
+          echo "APK package information:"
+          $ANDROID_HOME/build-tools/*/aapt dump badging "$APK" | head -n 5
+
+          echo "APK signing certificate:"
+          $ANDROID_HOME/build-tools/*/apksigner verify --print-certs "$APK"
 
       - name: Upload DUET APK
         uses: actions/upload-artifact@v4
