@@ -1,4 +1,4 @@
-name: Deploy DUET Firebase Functions 
+name: Deploy DUET Firebase
 
 on:
   workflow_dispatch:
@@ -11,17 +11,22 @@ on:
       - '.firebaserc'
       - '.github/workflows/deploy-firebase.yml'
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
-    name: Deploy Firebase Functions
+    name: Deploy DUET Firebase Functions
     runs-on: ubuntu-latest
-
-    permissions:
-      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
 
       - name: Check Firebase Secret
         env:
@@ -31,12 +36,6 @@ jobs:
             echo "ERROR: FIREBASE_SERVICE_ACCOUNT secret is missing."
             exit 1
           fi
-          echo "Firebase service account secret found."
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
 
       - name: Authenticate with Google Cloud
         uses: google-github-actions/auth@v2
@@ -45,7 +44,7 @@ jobs:
 
       - name: Install Firebase Functions dependencies
         working-directory: functions
-        run: npm install
+        run: npm ci
 
       - name: Install Firebase CLI
         run: npm install --global firebase-tools
@@ -53,5 +52,10 @@ jobs:
       - name: Verify Firebase project
         run: firebase projects:list
 
+      - name: Validate Firebase configuration
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('firebase.json', 'utf8'))"
+          node -e "JSON.parse(require('fs').readFileSync('.firebaserc', 'utf8'))"
+
       - name: Deploy Firebase Functions
-        run: firebase deploy --only functions --project duet-b54b5
+        run: firebase deploy --only functions --project duet-b54b5 --non-interactive
