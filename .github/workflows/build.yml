@@ -224,6 +224,9 @@ jobs:
           permission = '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />'
 
           if permission not in text:
+              if "<application" not in text:
+                  raise SystemExit("Application tag missing")
+
               text = text.replace(
                   "<application",
                   permission + "\n    <application",
@@ -238,15 +241,16 @@ jobs:
         run: flutter pub get
 
       - name: Verify Dependencies
-        run: |
-          flutter pub deps
+        run: flutter pub deps
 
       - name: Build Universal Release APK
-        run: |
-          flutter build apk --release
+        run: flutter build apk --release
 
       - name: Inspect APK
+        shell: bash
         run: |
+          set -e
+
           APK="build/app/outputs/flutter-apk/app-release.apk"
 
           if [ ! -f "$APK" ]; then
@@ -254,17 +258,33 @@ jobs:
             exit 1
           fi
 
-          echo "APK information:"
+          echo "========== APK INFORMATION =========="
           ls -lh "$APK"
-
-          echo "APK SHA256:"
           sha256sum "$APK"
 
-          echo "APK package information:"
-          $ANDROID_HOME/build-tools/*/aapt dump badging "$APK" | head -n 5
+          echo "========== FIND ANDROID BUILD TOOLS =========="
 
-          echo "APK signing certificate:"
-          $ANDROID_HOME/build-tools/*/apksigner verify --print-certs "$APK"
+          AAPT=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
+
+          if [ -z "$AAPT" ] || [ -z "$APKSIGNER" ]; then
+            echo "ERROR: Android inspection tools missing"
+            exit 1
+          fi
+
+          echo "AAPT: $AAPT"
+          echo "APKSIGNER: $APKSIGNER"
+
+          echo "========== PACKAGE INFORMATION =========="
+          "$AAPT" dump badging "$APK"
+
+          echo "========== SDK INFORMATION =========="
+          "$AAPT" dump badging "$APK" | grep -E "sdkVersion|targetSdkVersion" || true
+
+          echo "========== APK SIGNATURE =========="
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+
+          echo "========== INSPECTION SUCCESS =========="
 
       - name: Upload DUET APK
         uses: actions/upload-artifact@v4
