@@ -27,6 +27,8 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+          cache: npm
+          cache-dependency-path: functions/package-lock.json
 
       - name: Check Firebase Secret
         env:
@@ -36,26 +38,54 @@ jobs:
             echo "ERROR: FIREBASE_SERVICE_ACCOUNT secret is missing."
             exit 1
           fi
+          echo "Firebase service account secret found."
+
+      - name: Validate Firebase Service Account
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          echo "$FIREBASE_SERVICE_ACCOUNT" | node -e "
+            let input = '';
+            process.stdin.on('data', chunk => input += chunk);
+            process.stdin.on('end', () => {
+              const account = JSON.parse(input);
+              if (!account.project_id || !account.client_email || !account.private_key) {
+                console.error('Invalid Firebase service account JSON.');
+                process.exit(1);
+              }
+              console.log('Firebase service account JSON is valid.');
+            });
+          "
 
       - name: Authenticate with Google Cloud
         uses: google-github-actions/auth@v2
         with:
           credentials_json: '${{ secrets.FIREBASE_SERVICE_ACCOUNT }}'
 
+      - name: Validate Firebase configuration
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('firebase.json', 'utf8'))"
+          node -e "JSON.parse(require('fs').readFileSync('.firebaserc', 'utf8'))"
+          echo "Firebase configuration is valid."
+
       - name: Install Firebase Functions dependencies
         working-directory: functions
-        run: npm ci
+        run: |
+          if [ ! -f package.json ]; then
+            echo "ERROR: functions/package.json is missing."
+            exit 1
+          fi
+          npm install --no-audit --no-fund
+
+      - name: Verify Firebase Functions dependencies
+        working-directory: functions
+        run: npm ls --depth=0
 
       - name: Install Firebase CLI
         run: npm install --global firebase-tools
 
       - name: Verify Firebase project
         run: firebase projects:list
-
-      - name: Validate Firebase configuration
-        run: |
-          node -e "JSON.parse(require('fs').readFileSync('firebase.json', 'utf8'))"
-          node -e "JSON.parse(require('fs').readFileSync('.firebaserc', 'utf8'))"
 
       - name: Deploy Firebase Functions
         run: firebase deploy --only functions --project duet-b54b5 --non-interactive
