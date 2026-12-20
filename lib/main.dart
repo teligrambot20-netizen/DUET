@@ -1638,7 +1638,9 @@ class _ChatRoomState extends State<ChatRoom> {
       batch.set(messageRef, {
         'senderId': uid,
         'type': 'voice',
-        'text': '',
+        // Notification worker reads 'text'; voice must carry a label
+        // or the worker skips it as an empty message.
+        'text': '🎤 ভয়েস মেসেজ',
         'audioBase64': audioBase64,
         'durationSeconds': duration,
         'createdAt': FieldValue.serverTimestamp(),

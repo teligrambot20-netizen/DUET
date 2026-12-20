@@ -15,7 +15,10 @@ exports.sendDuetNotification = onDocumentCreated(
     const chatId = event.params.chatId;
 
     const senderId = message.senderId;
-    const messageText = message.text;
+    const messageText =
+      message.type === "voice"
+        ? "🎤 ভয়েস মেসেজ"
+        : message.text;
 
     if (!senderId || !messageText) {
       return;
