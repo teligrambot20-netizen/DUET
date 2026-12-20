@@ -12,10 +12,15 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:record/record.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'package:path_provider/path_provider.dart';
 
-const navy = Color(0xFF10264A);
-const blue = Color(0xFF2864D7);
-const pale = Color(0xFFEAF1FF);
+const navy = Color(0xFF1C2B33);
+const blue = Color(0xFF2E6E63);
+const pale = Color(0xFFE3EDE9);
+const inkSoft = Color(0xFF5B6B72);
+const surfaceWarm = Color(0xFFF4F4F1);
 
 const String workerUrl =
     'https://duet-notifications.madrasapakapul34.workers.dev';
@@ -370,6 +375,50 @@ String formatTime(Timestamp? timestamp) {
   return '$hour:$minute $period';
 }
 
+String formatDuration(int totalSeconds) {
+  final minutes = totalSeconds ~/ 60;
+  final seconds = totalSeconds % 60;
+  return '$minutes:${seconds.toString().padLeft(2, '0')}';
+}
+
+/// Avatar with the person's initial, in a muted tone picked from the name.
+/// Looks personal and calm instead of a generic person icon everywhere.
+class InitialAvatar extends StatelessWidget {
+  final String name;
+  final double radius;
+
+  const InitialAvatar({super.key, required this.name, this.radius = 22});
+
+  static const tones = <Color>[
+    Color(0xFFDCE8E2),
+    Color(0xFFE4E0D4),
+    Color(0xFFDDE3EA),
+    Color(0xFFEBDFDA),
+    Color(0xFFE2E6D8),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final trimmed = name.trim();
+    final initial =
+        trimmed.isEmpty ? 'D' : trimmed.characters.first.toUpperCase();
+    final tone = tones[trimmed.hashCode.abs() % tones.length];
+
+    return CircleAvatar(
+      radius: radius,
+      backgroundColor: tone,
+      child: Text(
+        initial,
+        style: TextStyle(
+          color: navy,
+          fontSize: radius * 0.8,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+}
+
 class DuetApp extends StatelessWidget {
   const DuetApp({super.key});
 
@@ -390,8 +439,50 @@ class DuetApp extends StatelessWidget {
           localizationsDelegates: GlobalMaterialLocalizations.delegates,
           theme: ThemeData(
             useMaterial3: true,
-            colorScheme: ColorScheme.fromSeed(seedColor: blue),
-            scaffoldBackgroundColor: const Color(0xFFF7F9FC),
+            colorScheme: ColorScheme.fromSeed(
+              seedColor: blue,
+              surface: Colors.white,
+            ),
+            scaffoldBackgroundColor: surfaceWarm,
+            appBarTheme: const AppBarTheme(
+              backgroundColor: Colors.white,
+              foregroundColor: navy,
+              elevation: 0,
+              scrolledUnderElevation: 0.5,
+              surfaceTintColor: Colors.transparent,
+            ),
+            navigationBarTheme: NavigationBarThemeData(
+              backgroundColor: Colors.white,
+              indicatorColor: pale,
+              elevation: 0,
+              labelTextStyle: WidgetStateProperty.resolveWith(
+                (states) => TextStyle(
+                  fontSize: 12,
+                  fontWeight: states.contains(WidgetState.selected)
+                      ? FontWeight.w600
+                      : FontWeight.w400,
+                  color: states.contains(WidgetState.selected)
+                      ? navy
+                      : inkSoft,
+                ),
+              ),
+            ),
+            cardTheme: CardThemeData(
+              color: Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+                side: const BorderSide(color: Color(0xFFE4E4DE)),
+              ),
+            ),
+            snackBarTheme: SnackBarThemeData(
+              backgroundColor: navy,
+              contentTextStyle: const TextStyle(color: Colors.white),
+              behavior: SnackBarBehavior.floating,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
           ),
           home: const AuthGate(),
         );
@@ -618,8 +709,12 @@ class _LoginScreenState extends State<LoginScreen> {
               children: [
                 const CircleAvatar(
                   radius: 43,
-                  backgroundColor: pale,
-                  child: Icon(Icons.chat, size: 43, color: blue),
+                  backgroundColor: navy,
+                  child: Icon(
+                    Icons.chat_bubble_outline,
+                    size: 38,
+                    color: Colors.white,
+                  ),
                 ),
                 const SizedBox(height: 15),
                 const Text(
@@ -684,6 +779,13 @@ class _LoginScreenState extends State<LoginScreen> {
                   child: FilledButton(
                     style: FilledButton.styleFrom(
                       backgroundColor: blue,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      textStyle: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                     onPressed: loading ? null : submit,
                     child: loading
@@ -958,10 +1060,7 @@ class ChatsPage extends StatelessWidget {
                           vertical: 5,
                         ),
                         child: ListTile(
-                          leading: const CircleAvatar(
-                            backgroundColor: pale,
-                            child: Icon(Icons.person, color: blue),
-                          ),
+                          leading: InitialAvatar(name: name),
                           title: Text(
                             name,
                             style: const TextStyle(
@@ -1104,9 +1203,8 @@ class _ContactsPageState extends State<ContactsPage> {
             Card(
               color: Colors.white,
               child: ListTile(
-                leading: const CircleAvatar(
-                  backgroundColor: pale,
-                  child: Icon(Icons.person, color: blue),
+                leading: InitialAvatar(
+                  name: foundUser!['name']?.toString() ?? 'DUET User',
                 ),
                 title: Text(foundUser!['name'] ?? 'DUET User'),
                 subtitle: Text(foundUser!['phone'] ?? ''),
@@ -1191,6 +1289,23 @@ class _ChatRoomState extends State<ChatRoom> {
 
   final Set<String> knownMessageIds = {};
   final Set<String> selectedMessageIds = {};
+
+  // Voice messages
+  final AudioRecorder recorder = AudioRecorder();
+  final AudioPlayer voicePlayer = AudioPlayer();
+  bool hasText = false;
+  bool isRecording = false;
+  bool isUploadingVoice = false;
+  int recordSeconds = 0;
+  Timer? recordTimer;
+  String? recordingPath;
+
+  // Playback state (one voice message plays at a time)
+  String? playingMessageId;
+  bool isVoicePlaying = false;
+  final Map<String, String> voiceFileCache = {};
+  Duration voicePosition = Duration.zero;
+  final List<StreamSubscription<dynamic>> voiceSubscriptions = [];
 
   CollectionReference<Map<String, dynamic>> get messages {
     return db
@@ -1347,6 +1462,7 @@ class _ChatRoomState extends State<ChatRoom> {
 
       batch.set(messageRef, {
         'senderId': uid,
+        'type': 'text',
         'text': text,
         'createdAt': FieldValue.serverTimestamp(),
         'deliveredTo': [uid],
@@ -1383,6 +1499,316 @@ class _ChatRoomState extends State<ChatRoom> {
       controller.text = text;
       showMessage('মেসেজ পাঠানো যায়নি: $e');
     }
+  }
+
+
+  Future<void> startRecording() async {
+    if (isRecording || isUploadingVoice) return;
+
+    try {
+      final allowed = await recorder.hasPermission();
+      if (!allowed) {
+        showMessage(tr(
+          'ভয়েস পাঠাতে মাইক্রোফোনের অনুমতি দিন।',
+          'Allow microphone permission to send voice messages.',
+        ));
+        return;
+      }
+
+      final dir = await getTemporaryDirectory();
+      final path =
+          '${dir.path}/duet_voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+
+      await recorder.start(
+        const RecordConfig(
+          encoder: AudioEncoder.aacLc,
+          // 32 kbps mono: ~240 KB per minute, so even a full
+          // 2-minute voice note stays small enough to store
+          // base64-encoded inside the Firestore message document.
+          bitRate: 32000,
+          sampleRate: 22050,
+          numChannels: 1,
+        ),
+        path: path,
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        isRecording = true;
+        recordSeconds = 0;
+        recordingPath = path;
+      });
+
+      recordTimer?.cancel();
+      recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        setState(() => recordSeconds++);
+
+        // সর্বোচ্চ ২ মিনিটের ভয়েস মেসেজ।
+        if (recordSeconds >= 120) {
+          stopAndSendRecording();
+        }
+      });
+    } catch (e) {
+      debugPrint('Recording start failed: $e');
+      showMessage(tr(
+        'রেকর্ডিং শুরু করা যায়নি।',
+        'Could not start recording.',
+      ));
+    }
+  }
+
+  Future<void> cancelRecording() async {
+    recordTimer?.cancel();
+
+    try {
+      await recorder.cancel();
+    } catch (e) {
+      debugPrint('Recording cancel failed: $e');
+    }
+
+    final path = recordingPath;
+    if (path != null) {
+      try {
+        final file = File(path);
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    }
+
+    if (mounted) {
+      setState(() {
+        isRecording = false;
+        recordSeconds = 0;
+        recordingPath = null;
+      });
+    }
+  }
+
+  Future<void> stopAndSendRecording() async {
+    if (!isRecording || isUploadingVoice) return;
+
+    recordTimer?.cancel();
+    final duration = recordSeconds;
+
+    String? path;
+    try {
+      path = await recorder.stop();
+    } catch (e) {
+      debugPrint('Recording stop failed: $e');
+    }
+    path ??= recordingPath;
+
+    if (mounted) {
+      setState(() {
+        isRecording = false;
+        recordSeconds = 0;
+        recordingPath = null;
+      });
+    }
+
+    if (path == null || duration < 1) {
+      showMessage(tr(
+        'ভয়েস মেসেজটি খুব ছোট। আরেকটু লম্বা করে বলুন।',
+        'Voice message is too short. Please record a little longer.',
+      ));
+      return;
+    }
+
+    setState(() => isUploadingVoice = true);
+
+    try {
+      final file = File(path);
+      final bytes = await file.readAsBytes();
+      final audioBase64 = base64Encode(bytes);
+
+      // Firestore document limit is 1 MiB; keep a safe margin.
+      if (audioBase64.length > 700 * 1024) {
+        showMessage(tr(
+          'ভয়েস মেসেজটি বেশি লম্বা হয়ে গেছে। ছোট করে আবার পাঠান।',
+          'This voice message is too long. Please send a shorter one.',
+        ));
+        return;
+      }
+
+      final members = [uid, widget.otherUid]..sort();
+      final messageRef = messages.doc();
+      final batch = db.batch();
+
+      batch.set(messageRef, {
+        'senderId': uid,
+        'type': 'voice',
+        'text': '',
+        'audioBase64': audioBase64,
+        'durationSeconds': duration,
+        'createdAt': FieldValue.serverTimestamp(),
+        'deliveredTo': [uid],
+        'readBy': [uid],
+        'deletedFor': <String>[],
+        'deletedForEveryone': false,
+      });
+
+      batch.set(
+        db.collection('chats').doc(widget.chatId),
+        {
+          'participants': members,
+          'lastMessage': '🎤 ভয়েস মেসেজ',
+          'updatedAt': FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+
+      await batch.commit();
+
+      unawaited(sendWorkerNotification(
+        chatId: widget.chatId,
+        messageId: messageRef.id,
+      ));
+
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+
+      scrollToBottom();
+    } catch (e) {
+      debugPrint('Voice message send failed: $e');
+      showMessage(tr(
+        'ভয়েস মেসেজ পাঠানো যায়নি। ইন্টারনেট পরীক্ষা করে আবার চেষ্টা করুন।',
+        'Could not send the voice message. Check your connection and try again.',
+      ));
+    } finally {
+      if (mounted) {
+        setState(() => isUploadingVoice = false);
+      }
+    }
+  }
+
+  Future<String> voiceFileFor(String messageId, String audioBase64) async {
+    final cached = voiceFileCache[messageId];
+    if (cached != null && await File(cached).exists()) {
+      return cached;
+    }
+
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/duet_voice_play_$messageId.m4a');
+    await file.writeAsBytes(base64Decode(audioBase64), flush: true);
+    voiceFileCache[messageId] = file.path;
+    return file.path;
+  }
+
+  Future<void> toggleVoicePlayback(
+    String messageId,
+    String audioBase64,
+  ) async {
+    try {
+      if (playingMessageId == messageId && isVoicePlaying) {
+        await voicePlayer.pause();
+        return;
+      }
+
+      if (playingMessageId == messageId && !isVoicePlaying) {
+        await voicePlayer.resume();
+        return;
+      }
+
+      await voicePlayer.stop();
+      final filePath = await voiceFileFor(messageId, audioBase64);
+      if (!mounted) return;
+
+      setState(() {
+        playingMessageId = messageId;
+        voicePosition = Duration.zero;
+      });
+
+      await voicePlayer.play(DeviceFileSource(filePath));
+    } catch (e) {
+      debugPrint('Voice playback failed: $e');
+      showMessage(tr(
+        'ভয়েস মেসেজটি চালানো যায়নি।',
+        'Could not play this voice message.',
+      ));
+    }
+  }
+
+  Widget buildVoiceContent(
+    QueryDocumentSnapshot<Map<String, dynamic>> doc,
+    Map<String, dynamic> data,
+    bool mine,
+  ) {
+    final audioBase64 = data['audioBase64']?.toString() ?? '';
+    final durationSeconds = (data['durationSeconds'] as num?)?.toInt() ?? 0;
+    final isThis = playingMessageId == doc.id;
+    final playing = isThis && isVoicePlaying;
+    final shownSeconds = isThis && voicePosition.inSeconds > 0
+        ? voicePosition.inSeconds
+        : durationSeconds;
+
+    // Deterministic little bars so every voice note has a calm waveform look.
+    final seed = doc.id.hashCode.abs();
+    final bars = List<double>.generate(
+      22,
+      (i) => 6.0 + ((seed >> (i % 16)) % 13),
+    );
+
+    final fg = mine ? Colors.white : navy;
+    final barColor = mine ? Colors.white70 : inkSoft;
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        InkWell(
+          onTap: audioBase64.isEmpty
+              ? null
+              : () => toggleVoicePlayback(doc.id, audioBase64),
+          customBorder: const CircleBorder(),
+          child: CircleAvatar(
+            radius: 20,
+            backgroundColor: mine ? Colors.white : pale,
+            child: Icon(
+              playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+              color: blue,
+              size: 24,
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              height: 22,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  for (final height in bars)
+                    Container(
+                      width: 3,
+                      height: height,
+                      margin: const EdgeInsets.only(right: 2.5),
+                      decoration: BoxDecoration(
+                        color: barColor,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              formatDuration(shownSeconds),
+              style: TextStyle(
+                color: mine ? Colors.white70 : inkSoft,
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(width: 4),
+        Icon(Icons.mic_none_rounded, size: 16, color: fg.withValues(alpha: 0.6)),
+      ],
+    );
   }
 
   Future<void> copyMessage(String text) async {
@@ -1547,6 +1973,7 @@ class _ChatRoomState extends State<ChatRoom> {
     try {
       await doc.reference.update({
         'text': '',
+        'audioBase64': '',
         'deletedForEveryone': true,
         'deletedAt': FieldValue.serverTimestamp(),
       });
@@ -1571,6 +1998,7 @@ class _ChatRoomState extends State<ChatRoom> {
     final createdAt = data['createdAt'] as Timestamp?;
     final canEdit = mine &&
         !deleted &&
+        data['type'] != 'voice' &&
         createdAt != null &&
         DateTime.now().difference(createdAt.toDate()) <=
             const Duration(hours: 1);
@@ -1711,19 +2139,26 @@ class _ChatRoomState extends State<ChatRoom> {
           }
         },
         child: Container(
-          constraints: const BoxConstraints(maxWidth: 290),
-          margin: const EdgeInsets.only(bottom: 10),
-          padding: const EdgeInsets.all(13),
+          constraints: const BoxConstraints(maxWidth: 300),
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
           decoration: BoxDecoration(
             color: selected
-                ? Colors.orange.shade100
+                ? const Color(0xFFF3E9D2)
                 : mine
                     ? blue
                     : Colors.white,
-            borderRadius: BorderRadius.circular(17),
+            borderRadius: BorderRadius.only(
+              topLeft: const Radius.circular(18),
+              topRight: const Radius.circular(18),
+              bottomLeft: Radius.circular(mine ? 18 : 6),
+              bottomRight: Radius.circular(mine ? 6 : 18),
+            ),
             border: selected
-                ? Border.all(color: Colors.orange, width: 2)
-                : null,
+                ? Border.all(color: const Color(0xFFC9A86A), width: 1.5)
+                : mine
+                    ? null
+                    : Border.all(color: const Color(0xFFE4E4DE)),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
@@ -1737,12 +2172,18 @@ class _ChatRoomState extends State<ChatRoom> {
                     fontStyle: FontStyle.italic,
                   ),
                 )
+              else if (data['type'] == 'voice')
+                buildVoiceContent(doc, data, mine)
               else
-                Text(
-                  text,
-                  style: TextStyle(
-                    color: mine ? Colors.white : navy,
-                    fontSize: 15,
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    text,
+                    style: TextStyle(
+                      color: mine ? Colors.white : navy,
+                      fontSize: 15,
+                      height: 1.35,
+                    ),
                   ),
                 ),
               const SizedBox(height: 5),
@@ -1776,7 +2217,7 @@ class _ChatRoomState extends State<ChatRoom> {
                               : Icons.check,
                       size: 15,
                       color: seen
-                          ? Colors.lightBlueAccent
+                          ? Color(0xFFBFE3D8)
                           : Colors.white70,
                     ),
                   ],
@@ -1786,7 +2227,7 @@ class _ChatRoomState extends State<ChatRoom> {
                 const Text(
                   'Seen',
                   style: TextStyle(
-                    color: Colors.lightBlueAccent,
+                    color: Color(0xFFBFE3D8),
                     fontSize: 10,
                   ),
                 ),
@@ -1809,11 +2250,45 @@ class _ChatRoomState extends State<ChatRoom> {
   void initState() {
     super.initState();
     scrollController.addListener(onScroll);
+
+    controller.addListener(() {
+      final nowHasText = controller.text.trim().isNotEmpty;
+      if (nowHasText != hasText && mounted) {
+        setState(() => hasText = nowHasText);
+      }
+    });
+
+    voiceSubscriptions.add(
+      voicePlayer.onPlayerStateChanged.listen((state) {
+        if (!mounted) return;
+        setState(() {
+          isVoicePlaying = state == PlayerState.playing;
+          if (state == PlayerState.completed ||
+              state == PlayerState.stopped) {
+            playingMessageId = null;
+            voicePosition = Duration.zero;
+          }
+        });
+      }),
+    );
+
+    voiceSubscriptions.add(
+      voicePlayer.onPositionChanged.listen((position) {
+        if (!mounted || playingMessageId == null) return;
+        setState(() => voicePosition = position);
+      }),
+    );
   }
 
   @override
   void dispose() {
     scrollController.removeListener(onScroll);
+    recordTimer?.cancel();
+    for (final sub in voiceSubscriptions) {
+      sub.cancel();
+    }
+    voicePlayer.dispose();
+    recorder.dispose();
     controller.dispose();
     scrollController.dispose();
     super.dispose();
@@ -1836,10 +2311,7 @@ class _ChatRoomState extends State<ChatRoom> {
             ? Text('${selectedMessageIds.length} selected')
             : Row(
                 children: [
-                  const CircleAvatar(
-                    backgroundColor: pale,
-                    child: Icon(Icons.person, color: blue),
-                  ),
+                  InitialAvatar(name: widget.otherName, radius: 19),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
@@ -1950,49 +2422,149 @@ class _ChatRoomState extends State<ChatRoom> {
             ),
           ),
           SafeArea(
+            top: false,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: controller,
-                      minLines: 1,
-                      maxLines: 5,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => sendMessage(),
-                      decoration: InputDecoration(
-                        hintText: tr(
-                          'মেসেজ লিখুন...',
-                          'Write a message...',
-                        ),
-                        filled: true,
-                        fillColor: Colors.white,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 17,
-                          vertical: 12,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(25),
-                          borderSide: BorderSide.none,
-                        ),
+              child: isRecording
+                  ? Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
                       ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  CircleAvatar(
-                    radius: 24,
-                    backgroundColor: blue,
-                    child: IconButton(
-                      onPressed: sendMessage,
-                      icon: const Icon(
-                        Icons.send_rounded,
+                      decoration: BoxDecoration(
                         color: Colors.white,
+                        borderRadius: BorderRadius.circular(28),
+                        border: Border.all(
+                          color: const Color(0xFFE4E4DE),
+                        ),
                       ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 10,
+                            height: 10,
+                            decoration: const BoxDecoration(
+                              color: Color(0xFFC0453E),
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Text(
+                            formatDuration(recordSeconds),
+                            style: const TextStyle(
+                              color: navy,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              tr(
+                                'রেকর্ড হচ্ছে...',
+                                'Recording...',
+                              ),
+                              style: const TextStyle(color: inkSoft),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: tr('বাতিল', 'Cancel'),
+                            onPressed: cancelRecording,
+                            icon: const Icon(
+                              Icons.delete_outline,
+                              color: Color(0xFFC0453E),
+                            ),
+                          ),
+                          CircleAvatar(
+                            radius: 23,
+                            backgroundColor: blue,
+                            child: IconButton(
+                              tooltip: tr('পাঠান', 'Send'),
+                              onPressed: stopAndSendRecording,
+                              icon: const Icon(
+                                Icons.send_rounded,
+                                color: Colors.white,
+                                size: 20,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  : Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: controller,
+                            minLines: 1,
+                            maxLines: 5,
+                            textInputAction: TextInputAction.send,
+                            onSubmitted: (_) => sendMessage(),
+                            decoration: InputDecoration(
+                              hintText: tr(
+                                'মেসেজ লিখুন...',
+                                'Write a message...',
+                              ),
+                              hintStyle:
+                                  const TextStyle(color: inkSoft),
+                              filled: true,
+                              fillColor: Colors.white,
+                              contentPadding:
+                                  const EdgeInsets.symmetric(
+                                horizontal: 17,
+                                vertical: 12,
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius:
+                                    BorderRadius.circular(25),
+                                borderSide: const BorderSide(
+                                  color: Color(0xFFE4E4DE),
+                                ),
+                              ),
+                              focusedBorder: OutlineInputBorder(
+                                borderRadius:
+                                    BorderRadius.circular(25),
+                                borderSide: const BorderSide(
+                                  color: blue,
+                                  width: 1.2,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        CircleAvatar(
+                          radius: 24,
+                          backgroundColor: blue,
+                          child: isUploadingVoice
+                              ? const SizedBox(
+                                  height: 20,
+                                  width: 20,
+                                  child: CircularProgressIndicator(
+                                    color: Colors.white,
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : IconButton(
+                                  tooltip: hasText
+                                      ? tr('পাঠান', 'Send')
+                                      : tr(
+                                          'ভয়েস মেসেজ',
+                                          'Voice message',
+                                        ),
+                                  onPressed: hasText
+                                      ? sendMessage
+                                      : startRecording,
+                                  icon: Icon(
+                                    hasText
+                                        ? Icons.send_rounded
+                                        : Icons.mic_none_rounded,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
-              ),
             ),
           ),
         ],
@@ -2019,10 +2591,9 @@ class ProfilePage extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const CircleAvatar(
+                InitialAvatar(
+                  name: user?['name']?.toString() ?? 'DUET User',
                   radius: 40,
-                  backgroundColor: pale,
-                  child: Icon(Icons.person, size: 42, color: blue),
                 ),
                 const SizedBox(height: 12),
                 Text(

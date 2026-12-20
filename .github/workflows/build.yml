@@ -209,7 +209,7 @@ jobs:
           print("Desugaring configured.")
           PY
 
-      - name: Configure Notification Permission
+      - name: Configure App Permissions
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -221,20 +221,26 @@ jobs:
 
           text = manifest.read_text()
 
-          permission = '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />'
+          permissions = [
+              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+              '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
+          ]
 
-          if permission not in text:
-              if "<application" not in text:
-                  raise SystemExit("Application tag missing")
+          if "<application" not in text:
+              raise SystemExit("Application tag missing")
 
-              text = text.replace(
-                  "<application",
-                  permission + "\n    <application",
-                  1
-              )
+          for permission in permissions:
+              if permission not in text:
+                  text = text.replace(
+                      "<application",
+                      permission + "\n    <application",
+                      1
+                  )
 
           manifest.write_text(text)
-          print("Notification permission configured.")
+          print("App permissions configured.")
           PY
 
       - name: Install Dependencies
