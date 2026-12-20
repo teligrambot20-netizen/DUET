@@ -516,7 +516,7 @@ class DuetApp extends StatelessWidget {
                   color: navy, fontSize: 16, fontWeight: FontWeight.w600),
               subtitleTextStyle: TextStyle(color: inkSoft, fontSize: 13),
             ),
-            pageTransitionsTheme: const PageTransitionsTheme(
+            pageTransitionsTheme: PageTransitionsTheme(
               builders: {
                 TargetPlatform.android: FadeUpwardsPageTransitionsBuilder(),
                 TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
