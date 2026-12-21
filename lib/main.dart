@@ -214,6 +214,24 @@ class SoundFx {
     }
   }
 
+  static final AudioPlayer _tonePlayer = AudioPlayer();
+
+  /// Soft single tone when the call connects, like a normal phone.
+  static Future<void> playConnect() async {
+    try {
+      await _tonePlayer.stop();
+      await _tonePlayer.play(AssetSource('sounds/connect.wav'));
+    } catch (_) {}
+  }
+
+  /// Two short descending tones when a connected call ends.
+  static Future<void> playEnd() async {
+    try {
+      await _tonePlayer.stop();
+      await _tonePlayer.play(AssetSource('sounds/end.wav'));
+    } catch (_) {}
+  }
+
   static Future<void> startRingback() async {
     if (_ringbackOn) return;
     _ringbackOn = true;
@@ -3649,6 +3667,8 @@ class CallSession extends ChangeNotifier {
 
   void _onConnected() {
     unawaited(SoundFx.stopRingback());
+    unawaited(SoundFx.playConnect());
+    HapticFeedback.mediumImpact();
     ringTimer?.cancel();
     if (status == 'connected') return;
     status = 'connected';
@@ -3989,9 +4009,13 @@ class CallSession extends ChangeNotifier {
   /// already closed itself, so we must not tell it to end again.
   void finish({bool fromCallkit = false}) {
     if (finished) return;
+    final wasConnected = status == 'connected' || accepted;
     finished = true;
     status = 'ended';
     unawaited(SoundFx.stopRingback());
+    if (wasConnected) {
+      unawaited(SoundFx.playEnd());
+    }
     ringTimer?.cancel();
     elapsedTimer?.cancel();
     callSub?.cancel();
