@@ -147,6 +147,38 @@ Future<void> showIncomingCallKit({
   await FlutterCallkitIncoming.showCallkitIncoming(params);
 }
 
+/// True when another call is already running/ringing on this phone.
+/// Checks the native call list too, because the FCM background isolate
+/// cannot see the main isolate's [CallManager]. Stale native calls
+/// whose Firestore document already ended are cleaned up on the way.
+Future<bool> isBusyWithOtherCall(String callId) async {
+  final session = CallManager.instance.active.value;
+  if (session != null && !session.finished) {
+    return session.callId != callId;
+  }
+  try {
+    final calls = await FlutterCallkitIncoming.activeCalls();
+    for (final call in calls) {
+      if (call.id.isEmpty || call.id == callId) continue;
+      var live = true;
+      try {
+        final snap = await db.collection('calls').doc(call.id).get();
+        final status = snap.data()?['status']?.toString();
+        live = status == 'ringing' || status == 'accepted';
+        if (!live) {
+          await FlutterCallkitIncoming.endCall(call.id);
+        }
+      } catch (_) {
+        // Cannot verify: assume the other call is real and stay busy.
+      }
+      if (live) return true;
+    }
+  } catch (e) {
+    debugPrint('Active call check failed: $e');
+  }
+  return false;
+}
+
 /// Entry point for an incoming call from FCM data. Works whether the
 /// worker sends callerName/callType or only type/callId/senderId —
 /// missing details are read from the Firestore call document.
@@ -154,7 +186,16 @@ Future<void> handleIncomingCallData(Map<String, dynamic> data) async {
   final callId = data['callId']?.toString() ?? '';
   if (callId.isEmpty) return;
   if (handledIncomingCallIds.contains(callId)) return;
-  if (CallManager.instance.active.value != null) return; // busy
+  if (await isBusyWithOtherCall(callId)) {
+    // Already in a call: do not ring again, tell the caller it is busy.
+    try {
+      await db
+          .collection('calls')
+          .doc(callId)
+          .update({'status': 'rejected', 'busy': true});
+    } catch (_) {}
+    return;
+  }
 
   var callerId = data['senderId']?.toString() ??
       data['callerId']?.toString() ??
@@ -162,17 +203,26 @@ Future<void> handleIncomingCallData(Map<String, dynamic> data) async {
   var callerName = data['callerName']?.toString() ?? '';
   var callType = data['callType']?.toString() ?? '';
 
-  if (callerId.isEmpty || callerName.isEmpty || callType.isEmpty) {
-    try {
-      final snap = await db.collection('calls').doc(callId).get();
-      final doc = snap.data();
-      if (doc == null) return;
-      if (doc['status']?.toString() != 'ringing') return;
-      callerId = doc['callerId']?.toString() ?? callerId;
-      callerName = doc['callerName']?.toString() ?? callerName;
-      callType = doc['type']?.toString() ?? callType;
-    } catch (e) {
-      debugPrint('Incoming call lookup failed: $e');
+  // Always verify the call is still ringing: the caller may have
+  // hung up while this phone was closed, and a stale push must not
+  // ring for a call that is already over.
+  try {
+    final snap = await db.collection('calls').doc(callId).get();
+    final doc = snap.data();
+    if (doc == null) return;
+    if (doc['status']?.toString() != 'ringing') {
+      try {
+        await FlutterCallkitIncoming.endCall(callId);
+      } catch (_) {}
+      return;
+    }
+    callerId = doc['callerId']?.toString() ?? callerId;
+    callerName = doc['callerName']?.toString() ?? callerName;
+    callType = doc['type']?.toString() ?? callType;
+  } catch (e) {
+    debugPrint('Incoming call lookup failed: $e');
+    // Offline lookup: still ring if the push carried full details.
+    if (callerId.isEmpty || callerName.isEmpty || callType.isEmpty) {
       return;
     }
   }
@@ -1112,17 +1162,29 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen>
+    with WidgetsBindingObserver {
   int selectedTab = 0;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? incomingCallSub;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _listenForIncomingCalls();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkFullScreenPermission();
+      // App may have been swiped away mid-call: clear any zombie call
+      // so it ends on both phones and "busy" does not stick.
+      unawaited(CallManager.instance.reconcileStaleCalls());
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(CallManager.instance.reconcileStaleCalls());
+    }
   }
 
   void _listenForIncomingCalls() {
@@ -1196,6 +1258,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     incomingCallSub?.cancel();
     super.dispose();
   }
@@ -3391,6 +3454,143 @@ class CallManager {
       active.value = null;
     }
   }
+
+  bool _reconciling = false;
+
+  /// Clean up calls left behind when the app was swiped away/killed
+  /// mid-call, so ending a call on one phone always ends it on the
+  /// other too — no zombie banner/notification, no stuck "busy".
+  /// Main isolate only (needs a UI context); the FCM background
+  /// isolate must never end a call the main isolate is running.
+  Future<void> reconcileStaleCalls() async {
+    if (_reconciling) return;
+    if (navigatorKey.currentContext == null) return;
+    final uid = auth.currentUser?.uid;
+    if (uid == null) return;
+    _reconciling = true;
+    try {
+      final session = active.value;
+      // Our own session: if the other side already ended it while we
+      // were away, tear it down locally as well.
+      if (session != null && !session.finished && session.callId != null) {
+        try {
+          final snap = await session.callRef.get();
+          final status = snap.data()?['status']?.toString();
+          if (!snap.exists ||
+              status == 'ended' ||
+              status == 'rejected' ||
+              status == 'missed') {
+            session.finish();
+          }
+        } catch (_) {}
+      }
+      final liveId = active.value?.callId;
+
+      // Native call UI left over from a killed process.
+      try {
+        final calls = await FlutterCallkitIncoming.activeCalls();
+        for (final call in calls) {
+          if (call.id.isEmpty || call.id == liveId) continue;
+          try {
+            final snap = await db.collection('calls').doc(call.id).get();
+            final data = snap.data();
+            final status = data?['status']?.toString();
+            final created = data?['createdAt'] as Timestamp?;
+            final staleRing = status == 'ringing' &&
+                created != null &&
+                DateTime.now().difference(created.toDate()) >
+                    const Duration(seconds: 90);
+            if (!snap.exists ||
+                status == 'ended' ||
+                status == 'rejected' ||
+                status == 'missed' ||
+                staleRing) {
+              if (staleRing) {
+                await db
+                    .collection('calls')
+                    .doc(call.id)
+                    .update({'status': 'missed'}).catchError((_) {});
+              }
+              await FlutterCallkitIncoming.endCall(call.id);
+            } else if (status == 'accepted') {
+              // Media peer died with the old process: end it for both.
+              await db
+                  .collection('calls')
+                  .doc(call.id)
+                  .update({'status': 'ended'}).catchError((_) {});
+              await FlutterCallkitIncoming.endCall(call.id);
+            }
+            // Fresh ringing: leave the incoming screen as it is.
+          } catch (e) {
+            debugPrint('Stale call cleanup failed: $e');
+          }
+        }
+      } catch (e) {
+        debugPrint('Active calls lookup failed: $e');
+      }
+
+      // Firestore calls involving me that no local session owns:
+      // accepted ones lost their peer when the app was killed, and
+      // outgoing ringing ones have nobody left to talk to.
+      for (final field in ['callerId', 'calleeId']) {
+        try {
+          final snap = await db
+              .collection('calls')
+              .where(field, isEqualTo: uid)
+              .where('status', isEqualTo: 'accepted')
+              .get();
+          for (final doc in snap.docs) {
+            if (doc.id == liveId) continue;
+            await doc.reference
+                .update({'status': 'ended'}).catchError((_) {});
+            try {
+              await FlutterCallkitIncoming.endCall(doc.id);
+            } catch (_) {}
+          }
+        } catch (e) {
+          debugPrint('Stale accepted call cleanup failed: $e');
+        }
+      }
+      try {
+        final snap = await db
+            .collection('calls')
+            .where('callerId', isEqualTo: uid)
+            .where('status', isEqualTo: 'ringing')
+            .get();
+        for (final doc in snap.docs) {
+          if (doc.id == liveId) continue;
+          final created = doc.data()['createdAt'] as Timestamp?;
+          if (created != null &&
+              DateTime.now().difference(created.toDate()) <
+                  const Duration(seconds: 90)) {
+            continue; // possibly just started elsewhere; leave it
+          }
+          await doc.reference
+              .update({'status': 'missed'}).catchError((_) {});
+          try {
+            await FlutterCallkitIncoming.endCall(doc.id);
+          } catch (_) {}
+        }
+      } catch (e) {
+        debugPrint('Stale ringing call cleanup failed: $e');
+      }
+    } finally {
+      _reconciling = false;
+    }
+  }
+}
+
+/// Set a call's status only while it is still ringing/accepted, so a
+/// late hang-up never overwrites rejected/missed/ended.
+Future<void> updateCallStatusIfLive(String callId, String status) async {
+  try {
+    final ref = db.collection('calls').doc(callId);
+    final snap = await ref.get();
+    final current = snap.data()?['status']?.toString();
+    if (current == 'ringing' || current == 'accepted') {
+      await ref.update({'status': status});
+    }
+  } catch (_) {}
 }
 
 /// Native call-screen events (accept / decline / hang up / timeout),
@@ -3448,6 +3648,10 @@ void setupCallkitEvents() {
           session.callId == callId &&
           !session.finished) {
         await session.endCall(fromCallkit: true);
+      } else if (callId.isNotEmpty) {
+        // Hung up from the notification after the app was killed and
+        // relaunched: still end it on the other phone too.
+        await updateCallStatusIfLive(callId, 'ended');
       }
     } else if (event is CallEventActionCallTimeout) {
       handledIncomingCallIds.remove(event.id);
@@ -3457,16 +3661,21 @@ void setupCallkitEvents() {
           !session.accepted) {
         session.finish(fromCallkit: true);
       }
+      if (event.id.isNotEmpty && (session == null || !session.accepted)) {
+        await updateCallStatusIfLive(event.id, 'missed');
+      }
     }
   });
 }
 
-void startOutgoingCall(
+Future<void> startOutgoingCall(
   BuildContext context, {
   required String otherUid,
   required String otherName,
   required bool video,
-}) {
+}) async {
+  await CallManager.instance.reconcileStaleCalls();
+  if (!context.mounted) return;
   if (CallManager.instance.isBusy) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -3530,6 +3739,7 @@ class CallSession extends ChangeNotifier {
 
   Timer? ringTimer;
   Timer? elapsedTimer;
+  Timer? disconnectTimer;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? callSub;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? candidateSub;
   final Set<String> seenCandidates = {};
@@ -3655,8 +3865,49 @@ class CallSession extends ChangeNotifier {
     };
     pc!.onConnectionState = (state) {
       debugPrint('Call connection state: $state');
-      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
-        _onConnected();
+      if (finished) return;
+      switch (state) {
+        case RTCPeerConnectionState.RTCPeerConnectionStateConnected:
+          disconnectTimer?.cancel();
+          disconnectTimer = null;
+          _onConnected();
+          break;
+        case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
+          // Other phone may have swiped the app away or lost network.
+          // Give it a short grace period to reconnect, then end the
+          // call cleanly on both sides instead of hanging forever.
+          disconnectTimer ??= Timer(const Duration(seconds: 10), () {
+            if (!finished) {
+              _snack(tr('সংযোগ বিচ্ছিন্ন — কল শেষ হয়েছে।',
+                  'Connection lost — call ended.'));
+              unawaited(endCall(newStatus: 'ended'));
+            }
+          });
+          break;
+        case RTCPeerConnectionState.RTCPeerConnectionStateFailed:
+        case RTCPeerConnectionState.RTCPeerConnectionStateClosed:
+          disconnectTimer?.cancel();
+          if (accepted || isCaller) {
+            unawaited(endCall(newStatus: 'ended'));
+          } else {
+            unawaited(decline());
+          }
+          break;
+        default:
+          break;
+      }
+    };
+    pc!.onIceConnectionState = (state) {
+      debugPrint('Call ICE state: $state');
+      if (finished) return;
+      if (state ==
+          RTCIceConnectionState.RTCIceConnectionStateFailed) {
+        disconnectTimer?.cancel();
+        if (accepted || isCaller) {
+          unawaited(endCall(newStatus: 'ended'));
+        } else {
+          unawaited(decline());
+        }
       }
     };
     try {
@@ -3871,6 +4122,21 @@ class CallSession extends ChangeNotifier {
     ringTimer?.cancel();
     await start();
     if (finished) return;
+    // Caller may have hung up while this phone was closed/ringing.
+    try {
+      final snap = await callRef.get();
+      final remoteStatus = snap.data()?['status']?.toString();
+      if (!snap.exists ||
+          remoteStatus == 'ended' ||
+          remoteStatus == 'rejected' ||
+          remoteStatus == 'missed') {
+        accepting = false;
+        finish();
+        return;
+      }
+    } catch (_) {
+      // Offline check failed: try to accept anyway.
+    }
     if (!await _setupPeer()) {
       accepting = false;
       await decline();
@@ -4018,6 +4284,7 @@ class CallSession extends ChangeNotifier {
     }
     ringTimer?.cancel();
     elapsedTimer?.cancel();
+    disconnectTimer?.cancel();
     callSub?.cancel();
     candidateSub?.cancel();
     localStream?.getTracks().forEach((t) => t.stop());
