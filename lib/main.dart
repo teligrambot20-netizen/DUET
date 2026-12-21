@@ -50,6 +50,15 @@ const AndroidNotificationChannel duetChannel =
   importance: Importance.high,
 );
 
+const AndroidNotificationChannel duetCallChannel =
+    AndroidNotificationChannel(
+  'duet_calls',
+  'DUET Calls',
+  description: 'Incoming DUET calls',
+  importance: Importance.max,
+  playSound: true,
+);
+
 final ValueNotifier<Locale> appLocale =
     ValueNotifier<Locale>(const Locale('en'));
 
@@ -76,13 +85,30 @@ Future<void> loadLanguage() async {
   );
 }
 
+/// A push is a call if it says so, or if it carries call details.
+/// (Defensive: if the worker's data ever has type overwritten by a
+/// generic value, the call must still ring outside the app.)
+bool isCallData(Map<String, dynamic> data) {
+  if (data['type']?.toString() == 'call') return true;
+  final callId = data['callId']?.toString() ?? '';
+  if (callId.isEmpty) return false;
+  final callType = data['callType']?.toString() ?? '';
+  return callType == 'audio' ||
+      callType == 'video' ||
+      (data['callerName']?.toString().isNotEmpty ?? false);
+}
+
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(
   RemoteMessage message,
 ) async {
-  await Firebase.initializeApp();
-  await loadLanguage();
-  if (message.data['type']?.toString() == 'call') {
+  try {
+    await Firebase.initializeApp();
+  } catch (_) {}
+  try {
+    await loadLanguage();
+  } catch (_) {}
+  if (isCallData(message.data)) {
     await handleIncomingCallData(message.data);
   }
 }
@@ -186,7 +212,8 @@ Future<void> handleIncomingCallData(Map<String, dynamic> data) async {
   final callId = data['callId']?.toString() ?? '';
   if (callId.isEmpty) return;
   if (handledIncomingCallIds.contains(callId)) return;
-  if (await isBusyWithOtherCall(callId)) {
+  if (await isBusyWithOtherCall(callId)
+      .timeout(const Duration(seconds: 5), onTimeout: () => false)) {
     // Already in a call: do not ring again, tell the caller it is busy.
     try {
       await db
@@ -207,7 +234,11 @@ Future<void> handleIncomingCallData(Map<String, dynamic> data) async {
   // hung up while this phone was closed, and a stale push must not
   // ring for a call that is already over.
   try {
-    final snap = await db.collection('calls').doc(callId).get();
+    final snap = await db
+        .collection('calls')
+        .doc(callId)
+        .get()
+        .timeout(const Duration(seconds: 5));
     final doc = snap.data();
     if (doc == null) return;
     if (doc['status']?.toString() != 'ringing') {
@@ -221,10 +252,9 @@ Future<void> handleIncomingCallData(Map<String, dynamic> data) async {
     callType = doc['type']?.toString() ?? callType;
   } catch (e) {
     debugPrint('Incoming call lookup failed: $e');
-    // Offline lookup: still ring if the push carried full details.
-    if (callerId.isEmpty || callerName.isEmpty || callType.isEmpty) {
-      return;
-    }
+    // Lookup failed (offline / auth not restored in the background
+    // isolate): still ring from the push details alone.
+    if (callerId.isEmpty) return;
   }
   if (callerId.isEmpty) return;
   if (callerName.isEmpty) callerName = 'DUET User';
@@ -236,15 +266,78 @@ Future<void> handleIncomingCallData(Map<String, dynamic> data) async {
     callerName: callerName,
     video: callType == 'video',
   );
+  var shown = false;
   try {
+    final canFullScreen =
+        await FlutterCallkitIncoming.canUseFullScreenIntent()
+            .timeout(const Duration(seconds: 3),
+                onTimeout: () => true);
     await showIncomingCallKit(
       callId: callId,
       callerId: callerId,
       callerName: callerName,
       video: callType == 'video',
     );
+    shown = canFullScreen;
   } catch (e) {
     debugPrint('showCallkitIncoming failed: $e');
+  }
+  if (!shown) {
+    // Fallback: a full-screen-intent notification so the call still
+    // appears outside the app with the phone's ringtone; tapping it
+    // opens DUET straight into the incoming-call flow.
+    await showIncomingCallFallback(
+      callId: callId,
+      callerId: callerId,
+      callerName: callerName,
+      video: callType == 'video',
+    );
+  }
+}
+
+/// Last-resort incoming-call alert via local notifications.
+Future<void> showIncomingCallFallback({
+  required String callId,
+  required String callerId,
+  required String callerName,
+  required bool video,
+}) async {
+  try {
+    const androidSettings =
+        AndroidInitializationSettings('@mipmap/ic_launcher');
+    await localNotifications.initialize(
+      const InitializationSettings(android: androidSettings),
+    );
+    final androidPlugin =
+        localNotifications.resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin>();
+    await androidPlugin?.createNotificationChannel(duetCallChannel);
+    await localNotifications.show(
+      callId.hashCode,
+      callerName,
+      video
+          ? tr('ভিডিও কল আসছে…', 'Incoming video call…')
+          : tr('অডিও কল আসছে…', 'Incoming audio call…'),
+      NotificationDetails(
+        android: AndroidNotificationDetails(
+          duetCallChannel.id,
+          duetCallChannel.name,
+          channelDescription: duetCallChannel.description,
+          importance: Importance.max,
+          priority: Priority.max,
+          category: AndroidNotificationCategory.call,
+          fullScreenIntent: true,
+          ongoing: true,
+          autoCancel: false,
+          timeoutAfter: 45000,
+          icon: '@mipmap/ic_launcher',
+        ),
+      ),
+      payload:
+          'call:$callId|$callerId|$callerName|${video ? 'video' : 'audio'}',
+    );
+  } catch (e) {
+    debugPrint('Incoming call fallback failed: $e');
   }
 }
 
@@ -493,6 +586,20 @@ Future<void> setupNotifications() async {
     initializationSettings,
     onDidReceiveNotificationResponse: (response) {
       final payload = response.payload;
+      if (payload != null && payload.startsWith('call:')) {
+        final parts = payload.substring(5).split('|');
+        if (parts.length == 4) {
+          handledIncomingCallIds.remove(parts[0]);
+          unawaited(handleIncomingCallData({
+            'callId': parts[0],
+            'senderId': parts[1],
+            'callerName': parts[2],
+            'callType': parts[3],
+          }));
+          CallManager.instance.openCallScreen();
+        }
+        return;
+      }
       if (payload == 'call:active') {
         CallManager.instance.openCallScreen();
         return;
@@ -508,6 +615,10 @@ Future<void> setupNotifications() async {
           AndroidFlutterLocalNotificationsPlugin>();
 
   await androidPlugin?.createNotificationChannel(duetChannel);
+  await androidPlugin?.createNotificationChannel(duetCallChannel);
+  try {
+    await androidPlugin?.requestNotificationsPermission();
+  } catch (_) {}
 
   await FirebaseMessaging.instance.requestPermission(
     alert: true,
@@ -516,7 +627,7 @@ Future<void> setupNotifications() async {
   );
 
   FirebaseMessaging.onMessage.listen((message) async {
-    if (message.data['type']?.toString() == 'call') {
+    if (isCallData(message.data)) {
       await handleIncomingCallData(message.data);
       return;
     }
@@ -544,7 +655,7 @@ Future<void> setupNotifications() async {
   });
 
   FirebaseMessaging.onMessageOpenedApp.listen((message) {
-    if (message.data['type']?.toString() == 'call') {
+    if (isCallData(message.data)) {
       handleIncomingCallData(message.data);
       return;
     }
@@ -555,11 +666,30 @@ Future<void> setupNotifications() async {
     }
   });
 
+  try {
+    final launch =
+        await localNotifications.getNotificationAppLaunchDetails();
+    final payload = launch?.notificationResponse?.payload;
+    if (launch?.didNotificationLaunchApp == true &&
+        payload != null &&
+        payload.startsWith('call:')) {
+      final parts = payload.substring(5).split('|');
+      if (parts.length == 4) {
+        unawaited(handleIncomingCallData({
+          'callId': parts[0],
+          'senderId': parts[1],
+          'callerName': parts[2],
+          'callType': parts[3],
+        }));
+      }
+    }
+  } catch (_) {}
+
   final initialMessage =
       await FirebaseMessaging.instance.getInitialMessage();
 
   if (initialMessage != null) {
-    if (initialMessage.data['type']?.toString() == 'call') {
+    if (isCallData(initialMessage.data)) {
       unawaited(handleIncomingCallData(initialMessage.data));
     } else {
       final chatId = initialMessage.data['chatId']?.toString();
@@ -574,12 +704,12 @@ Future<void> setupNotifications() async {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  await Firebase.initializeApp();
-  await loadLanguage();
-
   FirebaseMessaging.onBackgroundMessage(
     firebaseMessagingBackgroundHandler,
   );
+
+  await Firebase.initializeApp();
+  await loadLanguage();
 
   await setupNotifications();
   setupTokenListeners();
