@@ -17,12 +17,18 @@ import 'package:record/record.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
+import 'package:flutter_callkit_incoming/entities/entities.dart';
 
-const navy = Color(0xFF1C2B33);
-const blue = Color(0xFF2E6E63);
-const pale = Color(0xFFE3EDE9);
-const inkSoft = Color(0xFF5B6B72);
-const surfaceWarm = Color(0xFFF4F4F1);
+/// DUET two-colour system: bright tiya (parrot teal-green) as the
+/// signature colour, deep teal-ink for text and dark surfaces.
+const navy = Color(0xFF0A2E2A); // deep teal-ink
+const blue = Color(0xFF00A878); // tiya
+const tiyaBright = Color(0xFF00C48C);
+const pale = Color(0xFFDFF3EC);
+const inkSoft = Color(0xFF5A7370);
+const surfaceWarm = Color(0xFFF6FAF8);
+const lineSoft = Color(0xFFE1ECE8);
 
 const String workerUrl =
     'https://duet-notifications.madrasapakapul34.workers.dev';
@@ -45,7 +51,7 @@ const AndroidNotificationChannel duetChannel =
 );
 
 final ValueNotifier<Locale> appLocale =
-    ValueNotifier<Locale>(const Locale('bn'));
+    ValueNotifier<Locale>(const Locale('en'));
 
 String? pendingNotificationChatId;
 String? openingNotificationChatId;
@@ -63,10 +69,10 @@ Future<void> changeLanguage(String languageCode) async {
 
 Future<void> loadLanguage() async {
   final prefs = await SharedPreferences.getInstance();
-  final language = prefs.getString('duet_language') ?? 'bn';
+  final language = prefs.getString('duet_language') ?? 'en';
 
   appLocale.value = Locale(
-    language == 'en' ? 'en' : 'bn',
+    language == 'bn' ? 'bn' : 'en',
   );
 }
 
@@ -75,6 +81,158 @@ Future<void> firebaseMessagingBackgroundHandler(
   RemoteMessage message,
 ) async {
   await Firebase.initializeApp();
+  await loadLanguage();
+  if (message.data['type']?.toString() == 'call') {
+    await handleIncomingCallData(message.data);
+  }
+}
+
+/// Call ids already shown as an incoming-call screen, so the Firestore
+/// listener and the FCM push never ring twice for the same call.
+final Set<String> handledIncomingCallIds = {};
+
+/// Show the native incoming-call screen (system ringtone, full screen
+/// over the lock screen) and tell the caller we are truly ringing.
+Future<void> showIncomingCallKit({
+  required String callId,
+  required String callerId,
+  required String callerName,
+  required bool video,
+}) async {
+  // Ringing acknowledgement: only now may the caller see "Ringing…".
+  unawaited(
+    db.collection('calls').doc(callId).update({
+      'calleeRinging': true,
+      'ringingAt': FieldValue.serverTimestamp(),
+    }).catchError((Object e) {
+      debugPrint('Ringing ack failed: $e');
+    }),
+  );
+
+  final params = CallKitParams(
+    id: callId,
+    nameCaller: callerName,
+    appName: 'DUET',
+    handle: video
+        ? tr('ভিডিও কল', 'Video call')
+        : tr('অডিও কল', 'Audio call'),
+    type: video ? 1 : 0,
+    duration: 45000,
+    extra: <String, dynamic>{
+      'callId': callId,
+      'callerId': callerId,
+      'callerName': callerName,
+      'callType': video ? 'video' : 'audio',
+    },
+    missedCallNotification: NotificationParams(
+      showNotification: true,
+      isShowCallback: false,
+      subtitle: tr('মিসড কল', 'Missed call'),
+    ),
+    android: AndroidParams(
+      isCustomNotification: true,
+      isShowLogo: false,
+      textAccept: tr('ধরুন', 'Accept'),
+      textDecline: tr('কাটুন', 'Decline'),
+      ringtonePath: 'system_ringtone_default',
+      backgroundColor: '#0A2E2A',
+      actionColor: '#00A878',
+      textColor: '#ffffff',
+      incomingCallNotificationChannelName: 'Incoming Call',
+      missedCallNotificationChannelName: 'Missed Call',
+      isShowCallID: false,
+      isShowFullLockedScreen: true,
+    ),
+  );
+  await FlutterCallkitIncoming.showCallkitIncoming(params);
+}
+
+/// Entry point for an incoming call from FCM data. Works whether the
+/// worker sends callerName/callType or only type/callId/senderId —
+/// missing details are read from the Firestore call document.
+Future<void> handleIncomingCallData(Map<String, dynamic> data) async {
+  final callId = data['callId']?.toString() ?? '';
+  if (callId.isEmpty) return;
+  if (handledIncomingCallIds.contains(callId)) return;
+  if (CallManager.instance.active.value != null) return; // busy
+
+  var callerId = data['senderId']?.toString() ??
+      data['callerId']?.toString() ??
+      '';
+  var callerName = data['callerName']?.toString() ?? '';
+  var callType = data['callType']?.toString() ?? '';
+
+  if (callerId.isEmpty || callerName.isEmpty || callType.isEmpty) {
+    try {
+      final snap = await db.collection('calls').doc(callId).get();
+      final doc = snap.data();
+      if (doc == null) return;
+      if (doc['status']?.toString() != 'ringing') return;
+      callerId = doc['callerId']?.toString() ?? callerId;
+      callerName = doc['callerName']?.toString() ?? callerName;
+      callType = doc['type']?.toString() ?? callType;
+    } catch (e) {
+      debugPrint('Incoming call lookup failed: $e');
+      return;
+    }
+  }
+  if (callerId.isEmpty) return;
+  if (callerName.isEmpty) callerName = 'DUET User';
+
+  handledIncomingCallIds.add(callId);
+  CallManager.instance.prepareIncoming(
+    callId: callId,
+    callerId: callerId,
+    callerName: callerName,
+    video: callType == 'video',
+  );
+  try {
+    await showIncomingCallKit(
+      callId: callId,
+      callerId: callerId,
+      callerName: callerName,
+      video: callType == 'video',
+    );
+  } catch (e) {
+    debugPrint('showCallkitIncoming failed: $e');
+  }
+}
+
+/// Premium in-app sounds: soft send chime and the outgoing ringback tone.
+class SoundFx {
+  SoundFx._();
+  static final AudioPlayer _sendPlayer = AudioPlayer();
+  static final AudioPlayer _ringbackPlayer = AudioPlayer();
+  static bool _ringbackOn = false;
+
+  static Future<void> playSend() async {
+    try {
+      await _sendPlayer.stop();
+      await _sendPlayer.play(AssetSource('sounds/send.wav'));
+    } catch (e) {
+      debugPrint('Send sound failed: $e');
+    }
+  }
+
+  static Future<void> startRingback() async {
+    if (_ringbackOn) return;
+    _ringbackOn = true;
+    try {
+      await _ringbackPlayer.setReleaseMode(ReleaseMode.loop);
+      await _ringbackPlayer.play(AssetSource('sounds/ringback.wav'));
+    } catch (e) {
+      _ringbackOn = false;
+      debugPrint('Ringback failed: $e');
+    }
+  }
+
+  static Future<void> stopRingback() async {
+    if (!_ringbackOn) return;
+    _ringbackOn = false;
+    try {
+      await _ringbackPlayer.stop();
+    } catch (_) {}
+  }
 }
 
 Future<void> saveFcmToken([String? refreshedToken]) async {
@@ -266,10 +424,13 @@ Future<void> setupNotifications() async {
   await localNotifications.initialize(
     initializationSettings,
     onDidReceiveNotificationResponse: (response) {
-      final chatId = response.payload;
-
-      if (chatId != null && chatId.isNotEmpty) {
-        openNotificationChat(chatId);
+      final payload = response.payload;
+      if (payload == 'call:active') {
+        CallManager.instance.openCallScreen();
+        return;
+      }
+      if (payload != null && payload.isNotEmpty) {
+        openNotificationChat(payload);
       }
     },
   );
@@ -287,6 +448,10 @@ Future<void> setupNotifications() async {
   );
 
   FirebaseMessaging.onMessage.listen((message) async {
+    if (message.data['type']?.toString() == 'call') {
+      await handleIncomingCallData(message.data);
+      return;
+    }
     final notification = message.notification;
     if (notification == null) return;
 
@@ -311,6 +476,10 @@ Future<void> setupNotifications() async {
   });
 
   FirebaseMessaging.onMessageOpenedApp.listen((message) {
+    if (message.data['type']?.toString() == 'call') {
+      handleIncomingCallData(message.data);
+      return;
+    }
     final chatId = message.data['chatId']?.toString();
 
     if (chatId != null && chatId.isNotEmpty) {
@@ -322,10 +491,14 @@ Future<void> setupNotifications() async {
       await FirebaseMessaging.instance.getInitialMessage();
 
   if (initialMessage != null) {
-    final chatId = initialMessage.data['chatId']?.toString();
+    if (initialMessage.data['type']?.toString() == 'call') {
+      unawaited(handleIncomingCallData(initialMessage.data));
+    } else {
+      final chatId = initialMessage.data['chatId']?.toString();
 
-    if (chatId != null && chatId.isNotEmpty) {
-      pendingNotificationChatId = chatId;
+      if (chatId != null && chatId.isNotEmpty) {
+        pendingNotificationChatId = chatId;
+      }
     }
   }
 }
@@ -342,6 +515,7 @@ Future<void> main() async {
 
   await setupNotifications();
   setupTokenListeners();
+  setupCallkitEvents();
 
   runApp(const DuetApp());
 }
@@ -392,11 +566,11 @@ class InitialAvatar extends StatelessWidget {
   const InitialAvatar({super.key, required this.name, this.radius = 22});
 
   static const tones = <Color>[
-    Color(0xFFDCE8E2),
-    Color(0xFFE4E0D4),
-    Color(0xFFDDE3EA),
-    Color(0xFFEBDFDA),
-    Color(0xFFE2E6D8),
+    Color(0xFFDFF3EC),
+    Color(0xFFCDEEDD),
+    Color(0xFFE4F2E9),
+    Color(0xFFD8EFE6),
+    Color(0xFFCFE8DF),
   ];
 
   @override
@@ -457,6 +631,13 @@ class DuetApp extends StatelessWidget {
               backgroundColor: Colors.white,
               indicatorColor: pale,
               elevation: 0,
+              iconTheme: WidgetStateProperty.resolveWith(
+                (states) => IconThemeData(
+                  color: states.contains(WidgetState.selected)
+                      ? blue
+                      : inkSoft,
+                ),
+              ),
               labelTextStyle: WidgetStateProperty.resolveWith(
                 (states) => TextStyle(
                   fontSize: 12,
@@ -532,6 +713,14 @@ class DuetApp extends StatelessWidget {
               ),
             ),
           ),
+          builder: (context, child) {
+            return Stack(
+              children: [
+                if (child != null) child,
+                const OngoingCallBanner(),
+              ],
+            );
+          },
           home: const AuthGate(),
         );
       },
@@ -676,7 +865,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
         if (!profile.exists) {
           await auth.signOut();
-          throw Exception('এই অ্যাকাউন্টের প্রোফাইল পাওয়া যায়নি।');
+          throw Exception(tr('এই অ্যাকাউন্টের প্রোফাইল পাওয়া যায়নি।', 'Profile not found for this account.'));
         }
       }
     } on FirebaseAuthException catch (e) {
@@ -711,7 +900,7 @@ class _LoginScreenState extends State<LoginScreen> {
           showMessage(e.message ?? 'Account error.');
       }
     } catch (e) {
-      showMessage('সমস্যা হয়েছে: $e');
+      showMessage(tr('সমস্যা হয়েছে: $e', 'Something went wrong: $e'));
     }
 
     if (mounted) {
@@ -755,10 +944,18 @@ class _LoginScreenState extends State<LoginScreen> {
             padding: const EdgeInsets.all(25),
             child: Column(
               children: [
-                const CircleAvatar(
-                  radius: 43,
-                  backgroundColor: navy,
-                  child: Icon(
+                Container(
+                  width: 88,
+                  height: 88,
+                  decoration: const BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [tiyaBright, blue],
+                    ),
+                  ),
+                  child: const Icon(
                     Icons.chat_bubble_outline,
                     size: 38,
                     color: Colors.white,
@@ -874,19 +1071,6 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                 ),
                 const SizedBox(height: 10),
-                TextButton.icon(
-                  onPressed: () {
-                    changeLanguage(
-                      appLocale.value.languageCode == 'bn' ? 'en' : 'bn',
-                    );
-                  },
-                  icon: const Icon(Icons.language),
-                  label: Text(
-                    appLocale.value.languageCode == 'bn'
-                        ? 'English'
-                        : 'বাংলা',
-                  ),
-                ),
                 Text(
                   tr('পরীক্ষামূলক সংস্করণ • OTP ছাড়াই', 'Test version • No OTP'),
                   style: const TextStyle(
@@ -918,6 +1102,9 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _listenForIncomingCalls();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkFullScreenPermission();
+    });
   }
 
   void _listenForIncomingCalls() {
@@ -930,7 +1117,6 @@ class _HomeScreenState extends State<HomeScreen> {
         .snapshots()
         .listen((snap) {
       for (final doc in snap.docs) {
-        if (activeCallScreenId != null) return;
         final data = doc.data();
         final created = data['createdAt'] as Timestamp?;
         if (created != null &&
@@ -939,26 +1125,55 @@ class _HomeScreenState extends State<HomeScreen> {
           continue; // stale ring
         }
         final callerId = data['callerId']?.toString() ?? '';
-        if (callerId.isEmpty || !mounted) return;
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            fullscreenDialog: true,
-            builder: (_) => CallScreen(
-              isCaller: false,
-              callId: doc.id,
-              otherUid: callerId,
-              otherName: data['callerName']?.toString() ?? 'DUET User',
-              video: data['type'] == 'video',
-              chatId: makeChatId(uid, callerId),
-            ),
-          ),
-        );
+        if (callerId.isEmpty) continue;
+        unawaited(handleIncomingCallData({
+          'callId': doc.id,
+          'senderId': callerId,
+          'callerName': data['callerName']?.toString() ?? 'DUET User',
+          'callType': data['type']?.toString() ?? 'audio',
+        }));
         return;
       }
     }, onError: (Object e) {
       debugPrint('Incoming call listen failed: $e');
     });
+  }
+
+  Future<void> _checkFullScreenPermission() async {
+    try {
+      final canUse =
+          await FlutterCallkitIncoming.canUseFullScreenIntent();
+      if (canUse || !mounted) return;
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool('duet_fsi_asked') == true) return;
+      await prefs.setBool('duet_fsi_asked', true);
+      if (!mounted) return;
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(tr('কল আসার স্ক্রিন', 'Incoming call screen')),
+          content: Text(tr(
+            'অ্যাপ বন্ধ থাকলেও কল আসার স্ক্রিন দেখাতে ফোনের সেটিংস থেকে DUET-কে "Full-screen notifications" অনুমতি দিন।',
+            'To show the incoming-call screen even when the app is closed, allow "Full-screen notifications" for DUET in your phone settings.',
+          )),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: Text(tr('পরে', 'Later')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: Text(tr('সেটিংসে যান', 'Open settings')),
+            ),
+          ],
+        ),
+      );
+      if (go == true) {
+        await FlutterCallkitIncoming.requestFullIntentPermission();
+      }
+    } catch (e) {
+      debugPrint('Full-screen permission check failed: $e');
+    }
   }
 
   @override
@@ -1458,7 +1673,7 @@ Future<void> openChatRoom(
     if (!context.mounted) return;
 
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('চ্যাট খুলতে সমস্যা হয়েছে: $e')),
+      SnackBar(content: Text(tr('চ্যাট খুলতে সমস্যা হয়েছে: $e', 'Could not open the chat: $e'))),
     );
   }
 }
@@ -1696,10 +1911,11 @@ class _ChatRoomState extends State<ChatRoom> {
         }),
       );
 
+      unawaited(SoundFx.playSend());
       scrollToBottom();
     } catch (e) {
       controller.text = text;
-      showMessage('মেসেজ পাঠানো যায়নি: $e');
+      showMessage(tr('মেসেজ পাঠানো যায়নি: $e', 'Could not send the message: $e'));
     }
   }
 
@@ -1873,6 +2089,7 @@ class _ChatRoomState extends State<ChatRoom> {
         if (await file.exists()) await file.delete();
       } catch (_) {}
 
+      unawaited(SoundFx.playSend());
       scrollToBottom();
     } catch (e) {
       debugPrint('Voice message send failed: $e');
@@ -2348,7 +2565,7 @@ class _ChatRoomState extends State<ChatRoom> {
           padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
           decoration: BoxDecoration(
             color: selected
-                ? const Color(0xFFF3E9D2)
+                ? const Color(0xFFDFF3EC)
                 : mine
                     ? blue
                     : Colors.white,
@@ -2359,10 +2576,10 @@ class _ChatRoomState extends State<ChatRoom> {
               bottomRight: Radius.circular(mine ? 6 : 18),
             ),
             border: selected
-                ? Border.all(color: const Color(0xFFC9A86A), width: 1.5)
+                ? Border.all(color: blue, width: 1.5)
                 : mine
                     ? null
-                    : Border.all(color: const Color(0xFFE4E4DE)),
+                    : Border.all(color: lineSoft),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
@@ -2421,7 +2638,7 @@ class _ChatRoomState extends State<ChatRoom> {
                               : Icons.check,
                       size: 15,
                       color: seen
-                          ? Color(0xFFBFE3D8)
+                          ? Color(0xFFB9F0DC)
                           : Colors.white70,
                     ),
                   ],
@@ -2431,7 +2648,7 @@ class _ChatRoomState extends State<ChatRoom> {
                 const Text(
                   'Seen',
                   style: TextStyle(
-                    color: Color(0xFFBFE3D8),
+                    color: Color(0xFFB9F0DC),
                     fontSize: 10,
                   ),
                 ),
@@ -2659,7 +2876,7 @@ class _ChatRoomState extends State<ChatRoom> {
                         color: Colors.white,
                         borderRadius: BorderRadius.circular(28),
                         border: Border.all(
-                          color: const Color(0xFFE4E4DE),
+                          color: lineSoft,
                         ),
                       ),
                       child: Row(
@@ -2808,31 +3025,85 @@ class ProfilePage extends StatelessWidget {
       future: db.collection('users').doc(uid).get(),
       builder: (context, snapshot) {
         final user = snapshot.data?.data();
+        final name = user?['name']?.toString() ?? 'DUET User';
 
-        return Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                InitialAvatar(
-                  name: user?['name']?.toString() ?? 'DUET User',
-                  radius: 40,
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(18, 22, 18, 28),
+          children: [
+            Text(
+              tr('প্রোফাইল', 'Profile'),
+              style: const TextStyle(
+                fontSize: 25,
+                fontWeight: FontWeight.bold,
+                color: navy,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(22),
+                gradient: const LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [navy, blue],
                 ),
-                const SizedBox(height: 12),
-                Text(
-                  user?['name'] ?? 'DUET User',
-                  style: const TextStyle(
-                    fontSize: 22,
-                    color: navy,
-                    fontWeight: FontWeight.bold,
+              ),
+              child: Row(
+                children: [
+                  CircleAvatar(
+                    radius: 34,
+                    backgroundColor: Colors.white,
+                    child: Text(
+                      name.trim().isEmpty
+                          ? 'D'
+                          : name.trim().characters.first.toUpperCase(),
+                      style: const TextStyle(
+                        color: blue,
+                        fontSize: 28,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
                   ),
-                ),
-                Text(user?['phone'] ?? ''),
-                const SizedBox(height: 25),
-                Card(
-                  color: Colors.white,
-                  child: ListTile(
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          name,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 21,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          user?['phone']?.toString() ?? '',
+                          style: const TextStyle(color: Colors.white70),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 26),
+            Text(
+              tr('সেটিংস', 'Settings'),
+              style: const TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: navy,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Card(
+              color: Colors.white,
+              child: Column(
+                children: [
+                  ListTile(
                     leading: const Icon(Icons.language, color: blue),
                     title: Text(tr('অ্যাপের ভাষা', 'App language')),
                     subtitle: Text(
@@ -2845,12 +3116,12 @@ class ProfilePage extends StatelessWidget {
                       underline: const SizedBox.shrink(),
                       items: const [
                         DropdownMenuItem(
-                          value: 'bn',
-                          child: Text('বাংলা'),
-                        ),
-                        DropdownMenuItem(
                           value: 'en',
                           child: Text('English'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'bn',
+                          child: Text('বাংলা'),
                         ),
                       ],
                       onChanged: (value) {
@@ -2860,42 +3131,100 @@ class ProfilePage extends StatelessWidget {
                       },
                     ),
                   ),
-                ),
-                const SizedBox(height: 12),
-                Card(
-                  color: Colors.white,
-                  child: Column(
-                    children: [
-                      ListTile(
-                        leading: const Icon(Icons.call_outlined, color: blue),
-                        title: Text(tr('অডিও ও ভিডিও কল', 'Audio & video calls')),
-                        subtitle: Text(tr(
-                            'চ্যাট খুলে উপরের কল বাটন থেকে কল করুন।',
-                            'Open a chat and use the call buttons at the top.')),
-                      ),
-                      const Divider(height: 1, indent: 56),
-                      ListTile(
-                        leading: const Icon(Icons.info_outline, color: blue),
-                        title: const Text('DUET'),
-                        subtitle: Text(tr(
-                            'বাংলাদেশ থেকে তৈরি মেসেজিং অ্যাপ • সংস্করণ 1.0.0',
-                            'Messaging app made in Bangladesh • Version 1.0.0')),
-                      ),
-                    ],
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(
+                      Icons.fullscreen,
+                      color: blue,
+                    ),
+                    title: Text(tr(
+                      'কল আসার স্ক্রিনের অনুমতি',
+                      'Incoming call screen permission',
+                    )),
+                    subtitle: Text(tr(
+                      'অ্যাপ বন্ধ থাকলেও কল ধরার স্ক্রিন দেখানোর জন্য',
+                      'Shows the answer screen even when the app is closed',
+                    )),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () async {
+                      try {
+                        final canUse = await FlutterCallkitIncoming
+                            .canUseFullScreenIntent();
+                        if (!context.mounted) return;
+                        if (canUse) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(tr(
+                                'অনুমতি ইতিমধ্যে দেওয়া আছে।',
+                                'Permission is already granted.',
+                              )),
+                            ),
+                          );
+                        } else {
+                          await FlutterCallkitIncoming
+                              .requestFullIntentPermission();
+                        }
+                      } catch (e) {
+                        debugPrint('FSI permission failed: $e');
+                      }
+                    },
                   ),
-                ),
-                const SizedBox(height: 15),
-                FilledButton.icon(
-                  onPressed: () async {
-                    await removeCurrentFcmToken();
-                    await auth.signOut();
-                  },
-                  icon: const Icon(Icons.logout),
-                  label: Text(tr('লগআউট', 'Logout')),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
+            const SizedBox(height: 12),
+            Card(
+              color: Colors.white,
+              child: Column(
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.call_outlined, color: blue),
+                    title: Text(
+                        tr('অডিও ও ভিডিও কল', 'Audio & video calls')),
+                    subtitle: Text(tr(
+                        'চ্যাট খুলে উপরের কল বাটন থেকে কল করুন।',
+                        'Open a chat and use the call buttons at the top.')),
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(Icons.info_outline, color: blue),
+                    title: const Text('DUET'),
+                    subtitle: Text(tr(
+                        'বাংলাদেশ থেকে তৈরি মেসেজিং অ্যাপ • সংস্করণ 1.0.0',
+                        'Messaging app made in Bangladesh • Version 1.0.0')),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 22),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFFC0392B),
+                side: const BorderSide(color: Color(0xFFE8CFCB)),
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+              onPressed: () async {
+                if (CallManager.instance.active.value != null) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(tr(
+                        'কল চলছে — আগে কল শেষ করুন।',
+                        'A call is in progress — end it first.',
+                      )),
+                    ),
+                  );
+                  return;
+                }
+                await removeCurrentFcmToken();
+                await auth.signOut();
+              },
+              icon: const Icon(Icons.logout),
+              label: Text(tr('লগআউট', 'Logout')),
+            ),
+          ],
         );
       },
     );
@@ -2963,7 +3292,156 @@ Future<void> sendCallNotification(String callId) async {
   }
 }
 
-String? activeCallScreenId;
+/// Holds the one active call (if any) outside the navigation stack, so
+/// leaving the call screen — or the app — never loses the call.
+class CallManager {
+  CallManager._();
+  static final CallManager instance = CallManager._();
+
+  final ValueNotifier<CallSession?> active =
+      ValueNotifier<CallSession?>(null);
+
+  bool get isBusy => active.value != null;
+
+  /// Create (but do not answer) the session for an incoming call that
+  /// is ringing on the native call screen.
+  CallSession? prepareIncoming({
+    required String callId,
+    required String callerId,
+    required String callerName,
+    required bool video,
+  }) {
+    final current = active.value;
+    if (current != null) {
+      return current.callId == callId ? current : null;
+    }
+    final session = CallSession(
+      isCaller: false,
+      otherUid: callerId,
+      otherName: callerName,
+      video: video,
+      callId: callId,
+    );
+    active.value = session;
+    // Only the main isolate (with a UI) runs the session; in the FCM
+    // background isolate the accept event recreates it on app launch.
+    if (navigatorKey.currentContext != null) {
+      unawaited(session.start());
+    }
+    return session;
+  }
+
+  void openCallScreen() {
+    final session = active.value;
+    if (session == null || session.screenVisible || session.finished) {
+      return;
+    }
+    final navigator = navigatorKey.currentState;
+    if (navigator == null) {
+      // App may still be launching after accepting from the call screen.
+      var tries = 0;
+      Timer.periodic(const Duration(milliseconds: 400), (timer) {
+        tries++;
+        final nav = navigatorKey.currentState;
+        if (nav != null &&
+            active.value == session &&
+            !session.screenVisible &&
+            !session.finished) {
+          timer.cancel();
+          nav.push(
+            MaterialPageRoute(
+              fullscreenDialog: true,
+              builder: (_) => CallScreen(session: session),
+            ),
+          );
+        } else if (tries > 15 || session.finished) {
+          timer.cancel();
+        }
+      });
+      return;
+    }
+    navigator.push(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => CallScreen(session: session),
+      ),
+    );
+  }
+
+  void clearIfSame(CallSession session) {
+    if (active.value == session) {
+      active.value = null;
+    }
+  }
+}
+
+/// Native call-screen events (accept / decline / hang up / timeout),
+/// including when the app was closed and the call woke it up.
+void setupCallkitEvents() {
+  FlutterCallkitIncoming.onEvent.listen((event) async {
+    if (event == null) return;
+    debugPrint('Callkit event: ${event.eventName}');
+
+    if (event is CallEventActionCallAccept) {
+      final extra = event.callKitParams.extra ?? {};
+      final callId =
+          extra['callId']?.toString() ?? event.callKitParams.id;
+      final callerId = extra['callerId']?.toString() ?? '';
+      final callerName =
+          extra['callerName']?.toString() ?? 'DUET User';
+      final video = extra['callType']?.toString() == 'video';
+      if (callId.isEmpty || callerId.isEmpty) return;
+
+      var session = CallManager.instance.active.value;
+      if (session == null || session.callId != callId) {
+        session = CallManager.instance.prepareIncoming(
+          callId: callId,
+          callerId: callerId,
+          callerName: callerName,
+          video: video,
+        );
+      }
+      if (session == null) return;
+      CallManager.instance.openCallScreen();
+      await session.accept();
+    } else if (event is CallEventActionCallDecline) {
+      final extra = event.callKitParams.extra ?? {};
+      final callId =
+          extra['callId']?.toString() ?? event.callKitParams.id;
+      handledIncomingCallIds.remove(callId);
+      final session = CallManager.instance.active.value;
+      if (session != null && session.callId == callId) {
+        await session.decline(fromCallkit: true);
+      } else if (callId.isNotEmpty) {
+        try {
+          await db
+              .collection('calls')
+              .doc(callId)
+              .update({'status': 'rejected'});
+        } catch (_) {}
+      }
+    } else if (event is CallEventActionCallEnded) {
+      final extra = event.callKitParams.extra ?? {};
+      final callId =
+          extra['callId']?.toString() ?? event.callKitParams.id;
+      handledIncomingCallIds.remove(callId);
+      final session = CallManager.instance.active.value;
+      if (session != null &&
+          session.callId == callId &&
+          !session.finished) {
+        await session.endCall(fromCallkit: true);
+      }
+    } else if (event is CallEventActionCallTimeout) {
+      handledIncomingCallIds.remove(event.id);
+      final session = CallManager.instance.active.value;
+      if (session != null &&
+          session.callId == event.id &&
+          !session.accepted) {
+        session.finish(fromCallkit: true);
+      }
+    }
+  });
+}
 
 void startOutgoingCall(
   BuildContext context, {
@@ -2971,120 +3449,154 @@ void startOutgoingCall(
   required String otherName,
   required bool video,
 }) {
-  if (activeCallScreenId != null) return;
-  final uid = auth.currentUser!.uid;
+  if (CallManager.instance.isBusy) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(tr(
+          'একটা কল চলছে — আগে সেটা শেষ করে তারপর নতুন কল করুন।',
+          'A call is already in progress — end it before starting another.',
+        )),
+      ),
+    );
+    return;
+  }
+  final session = CallSession(
+    isCaller: true,
+    otherUid: otherUid,
+    otherName: otherName,
+    video: video,
+  );
+  CallManager.instance.active.value = session;
+  unawaited(session.start());
   Navigator.push(
     context,
     MaterialPageRoute(
       fullscreenDialog: true,
-      builder: (_) => CallScreen(
-        isCaller: true,
-        otherUid: otherUid,
-        otherName: otherName,
-        video: video,
-        chatId: makeChatId(uid, otherUid),
-      ),
+      builder: (_) => CallScreen(session: session),
     ),
   );
 }
 
-class CallScreen extends StatefulWidget {
-  final bool isCaller;
-  final String otherUid;
-  final String otherName;
-  final bool video;
-  final String chatId;
-
-  /// Existing call doc id (incoming calls only).
-  final String? callId;
-
-  const CallScreen({
-    super.key,
+/// One call's full state and WebRTC plumbing. Lives in [CallManager],
+/// independent of any screen, so back/minimise never ends the call.
+class CallSession extends ChangeNotifier {
+  CallSession({
     required this.isCaller,
     required this.otherUid,
     required this.otherName,
     required this.video,
-    required this.chatId,
     this.callId,
-  });
+  }) : status = isCaller ? 'calling' : 'incoming';
 
-  @override
-  State<CallScreen> createState() => _CallScreenState();
-}
-
-class _CallScreenState extends State<CallScreen> {
-  final localRenderer = RTCVideoRenderer();
-  final remoteRenderer = RTCVideoRenderer();
-
-  RTCPeerConnection? pc;
-  MediaStream? localStream;
+  final bool isCaller;
+  final String otherUid;
+  final String otherName;
+  final bool video;
   String? callId;
-  String status = 'ringing'; // ringing | accepted | connected | ended
+
+  /// calling | ringing | incoming | accepted | connected | ended
+  String status;
   bool accepted = false;
+  bool accepting = false;
   bool muted = false;
   bool speakerOn = false;
   bool cameraOn = true;
-  bool finishing = false;
-  bool logWritten = false;
+  bool finished = false;
+  bool screenVisible = false;
   int elapsedSeconds = 0;
+
+  final localRenderer = RTCVideoRenderer();
+  final remoteRenderer = RTCVideoRenderer();
+  RTCPeerConnection? pc;
+  MediaStream? localStream;
 
   Timer? ringTimer;
   Timer? elapsedTimer;
-  Timer? vibrateTimer;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? callSub;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? candidateSub;
   final Set<String> seenCandidates = {};
+  bool remoteDescriptionSet = false;
+  final List<RTCIceCandidate> pendingCandidates = [];
+  bool _started = false;
+  bool _logWritten = false;
+  Completer<void>? _ready;
 
-  String get uid => auth.currentUser!.uid;
+  String get uid => auth.currentUser?.uid ?? '';
+  String get chatId => makeChatId(uid, otherUid);
   DocumentReference<Map<String, dynamic>> get callRef =>
       db.collection('calls').doc(callId);
   String get myCandidates =>
-      widget.isCaller ? 'callerCandidates' : 'calleeCandidates';
+      isCaller ? 'callerCandidates' : 'calleeCandidates';
   String get theirCandidates =>
-      widget.isCaller ? 'calleeCandidates' : 'callerCandidates';
+      isCaller ? 'calleeCandidates' : 'callerCandidates';
 
-  @override
-  void initState() {
-    super.initState();
-    callId = widget.callId;
-    activeCallScreenId = callId ?? 'outgoing';
-    speakerOn = widget.video;
-    _init();
-  }
-
-  Future<void> _init() async {
-    await localRenderer.initialize();
-    await remoteRenderer.initialize();
-    if (widget.isCaller) {
-      await _startOutgoing();
-    } else {
-      _startRingingFeedback();
-      _listenToCall();
-      ringTimer = Timer(const Duration(seconds: 50), () {
-        if (!accepted) _finish(popOnly: true);
-      });
+  String get statusText {
+    switch (status) {
+      case 'connected':
+        return formatDuration(elapsedSeconds);
+      case 'accepted':
+        return tr('যুক্ত হচ্ছে…', 'Connecting…');
+      case 'ringing':
+        return tr('রিং হচ্ছে…', 'Ringing…');
+      case 'incoming':
+        return video
+            ? tr('ভিডিও কল আসছে…', 'Incoming video call…')
+            : tr('অডিও কল আসছে…', 'Incoming audio call…');
+      default:
+        return tr('কল দেওয়া হচ্ছে…', 'Calling…');
     }
-    if (mounted) setState(() {});
   }
 
-  void _startRingingFeedback() {
-    HapticFeedback.vibrate();
-    SystemSound.play(SystemSoundType.alert);
-    vibrateTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      HapticFeedback.vibrate();
-    });
+  /// Ask listeners (banner / call screen) to rebuild.
+  void refresh() => notifyListeners();
+
+  String get bannerText {
+    if (status == 'connected' || status == 'accepted') {
+      final label = video
+          ? tr('ভিডিও কলে আছেন', 'In video call')
+          : tr('অডিও কলে আছেন', 'In audio call');
+      return '$label • ${formatDuration(elapsedSeconds)}';
+    }
+    return '${otherName.isEmpty ? 'DUET' : otherName} • $statusText';
   }
 
-  void _stopRingingFeedback() {
-    vibrateTimer?.cancel();
-    vibrateTimer = null;
+  Future<void> start() async {
+    if (_started) return _ready?.future;
+    _started = true;
+    _ready = Completer<void>();
+    speakerOn = video;
+    try {
+      await localRenderer.initialize();
+      await remoteRenderer.initialize();
+      if (isCaller) {
+        await _startOutgoing();
+      } else {
+        _listenToCall();
+        ringTimer = Timer(const Duration(seconds: 50), () {
+          if (!accepted) finish();
+        });
+      }
+    } catch (e) {
+      debugPrint('Call start failed: $e');
+    } finally {
+      if (!(_ready?.isCompleted ?? true)) _ready?.complete();
+      notifyListeners();
+    }
+  }
+
+  void _snack(String message) {
+    final context = navigatorKey.currentContext;
+    if (context != null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    }
   }
 
   Future<bool> _setupPeer() async {
     try {
       localStream = await navigator.mediaDevices.getUserMedia({
         'audio': true,
-        'video': widget.video
+        'video': video
             ? {
                 'facingMode': 'user',
                 'width': {'ideal': 640},
@@ -3094,14 +3606,10 @@ class _CallScreenState extends State<CallScreen> {
       });
     } catch (e) {
       debugPrint('getUserMedia failed: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(tr(
-            'মাইক্রোফোন/ক্যামেরার অনুমতি পাওয়া যায়নি।',
-            'Microphone/camera permission was not granted.',
-          )),
-        ));
-      }
+      _snack(tr(
+        'মাইক্রোফোন/ক্যামেরার অনুমতি পাওয়া যায়নি।',
+        'Microphone/camera permission was not granted.',
+      ));
       return false;
     }
     localRenderer.srcObject = localStream;
@@ -3124,7 +3632,7 @@ class _CallScreenState extends State<CallScreen> {
     pc!.onTrack = (event) {
       if (event.streams.isNotEmpty) {
         remoteRenderer.srcObject = event.streams.first;
-        if (mounted) setState(() {});
+        notifyListeners();
       }
     };
     pc!.onConnectionState = (state) {
@@ -3140,20 +3648,28 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   void _onConnected() {
-    _stopRingingFeedback();
+    unawaited(SoundFx.stopRingback());
     ringTimer?.cancel();
     if (status == 'connected') return;
     status = 'connected';
     elapsedTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() => elapsedSeconds++);
+      elapsedSeconds++;
+      notifyListeners();
     });
-    if (mounted) setState(() {});
+    if (callId != null) {
+      unawaited(
+        FlutterCallkitIncoming.setCallConnected(callId!)
+            .catchError((Object e) {
+          debugPrint('setCallConnected failed: $e');
+        }),
+      );
+    }
+    notifyListeners();
   }
 
   Future<void> _startOutgoing() async {
     final ref = db.collection('calls').doc();
     callId = ref.id;
-    activeCallScreenId = callId;
     String myName = 'DUET User';
     try {
       final me = await db.collection('users').doc(uid).get();
@@ -3162,25 +3678,58 @@ class _CallScreenState extends State<CallScreen> {
     try {
       await ref.set({
         'callerId': uid,
-        'calleeId': widget.otherUid,
+        'calleeId': otherUid,
         'callerName': myName,
-        'type': widget.video ? 'video' : 'audio',
+        'type': video ? 'video' : 'audio',
         'status': 'ringing',
+        'calleeRinging': false,
         'createdAt': FieldValue.serverTimestamp(),
       });
     } catch (e) {
       debugPrint('Call create failed: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(tr('কল শুরু করা যায়নি।', 'Could not start the call.')),
-        ));
-        Navigator.pop(context);
-      }
+      _snack(tr('কল শুরু করা যায়নি।', 'Could not start the call.'));
+      finish();
       return;
     }
+    // Ongoing-call notification in the shade (not swipe-dismissible).
+    unawaited(
+      FlutterCallkitIncoming.startCall(
+        CallKitParams(
+          id: callId!,
+          nameCaller: otherName,
+          appName: 'DUET',
+          handle: video
+              ? tr('ভিডিও কল', 'Video call')
+              : tr('অডিও কল', 'Audio call'),
+          type: video ? 1 : 0,
+          extra: <String, dynamic>{
+            'callId': callId,
+            'callerId': otherUid,
+            'callerName': otherName,
+            'callType': video ? 'video' : 'audio',
+          },
+          callingNotification: NotificationParams(
+            showNotification: true,
+            isShowCallback: true,
+            subtitle: tr('কল দেওয়া হচ্ছে…', 'Calling…'),
+            callbackText: tr('কল শেষ করুন', 'Hang up'),
+          ),
+          android: const AndroidParams(
+            isCustomNotification: true,
+            isShowLogo: false,
+            backgroundColor: '#0A2E2A',
+            actionColor: '#00A878',
+            textColor: '#ffffff',
+            isShowCallID: false,
+          ),
+        ),
+      ).catchError((Object e) {
+        debugPrint('startCall notification failed: $e');
+      }),
+    );
     if (!await _setupPeer()) {
       await ref.update({'status': 'ended'}).catchError((_) {});
-      if (mounted) Navigator.pop(context);
+      finish();
       return;
     }
     _listenToCall();
@@ -3193,29 +3742,40 @@ class _CallScreenState extends State<CallScreen> {
       });
     } catch (e) {
       debugPrint('Offer failed: $e');
-      await _endCall(newStatus: 'ended');
+      await endCall(newStatus: 'ended');
       return;
     }
     unawaited(sendCallNotification(callId!));
     ringTimer = Timer(const Duration(seconds: 45), () {
-      if (!accepted) _endCall(newStatus: 'missed');
+      if (!accepted) endCall(newStatus: 'missed');
     });
-    if (mounted) setState(() {});
+    notifyListeners();
   }
 
   void _listenToCall() {
     if (callId == null) return;
     callSub = callRef.snapshots().listen((snap) async {
       final data = snap.data();
-      if (data == null || finishing) return;
+      if (data == null || finished) return;
       final remoteStatus = data['status']?.toString() ?? '';
-      if (widget.isCaller &&
+
+      // The other phone is truly ringing now.
+      if (isCaller &&
+          status == 'calling' &&
+          remoteStatus == 'ringing' &&
+          data['calleeRinging'] == true) {
+        status = 'ringing';
+        unawaited(SoundFx.startRingback());
+        notifyListeners();
+      }
+
+      if (isCaller &&
           remoteStatus == 'accepted' &&
           !accepted &&
           data['answer'] is Map) {
         accepted = true;
         status = 'accepted';
-        _stopRingingFeedback();
+        unawaited(SoundFx.stopRingback());
         ringTimer?.cancel();
         final answer = Map<String, dynamic>.from(data['answer'] as Map);
         try {
@@ -3223,21 +3783,24 @@ class _CallScreenState extends State<CallScreen> {
             answer['sdp']?.toString(),
             answer['type']?.toString(),
           ));
+          remoteDescriptionSet = true;
+          await _flushPendingCandidates();
         } catch (e) {
           debugPrint('Set answer failed: $e');
         }
-        if (mounted) setState(() {});
+        notifyListeners();
       } else if (remoteStatus == 'rejected' ||
           remoteStatus == 'ended' ||
           remoteStatus == 'missed') {
-        if (mounted && !finishing) {
-          final msg = remoteStatus == 'rejected'
-              ? tr('কলটি প্রত্যাখ্যান করা হয়েছে।', 'The call was declined.')
-              : tr('কল শেষ হয়েছে।', 'The call has ended.');
-          ScaffoldMessenger.of(context)
-              .showSnackBar(SnackBar(content: Text(msg)));
+        if (!finished) {
+          _snack(
+            remoteStatus == 'rejected'
+                ? tr('কলটি প্রত্যাখ্যান করা হয়েছে।',
+                    'The call was declined.')
+                : tr('কল শেষ হয়েছে।', 'The call has ended.'),
+          );
         }
-        _finish(popOnly: true);
+        finish();
       }
     });
   }
@@ -3249,12 +3812,20 @@ class _CallScreenState extends State<CallScreen> {
       for (final doc in snap.docs) {
         if (!seenCandidates.add(doc.id)) continue;
         final d = doc.data();
+        final candidate = RTCIceCandidate(
+          d['candidate']?.toString(),
+          d['sdpMid']?.toString(),
+          (d['sdpMLineIndex'] as num?)?.toInt(),
+        );
+        // Candidates can arrive before the remote description is set
+        // (e.g. callee candidates racing ahead of the answer). Adding
+        // them then fails and they would be lost, so queue them.
+        if (!remoteDescriptionSet || pc == null) {
+          pendingCandidates.add(candidate);
+          continue;
+        }
         try {
-          await pc?.addCandidate(RTCIceCandidate(
-            d['candidate']?.toString(),
-            d['sdpMid']?.toString(),
-            (d['sdpMLineIndex'] as num?)?.toInt(),
-          ));
+          await pc?.addCandidate(candidate);
         } catch (e) {
           debugPrint('Add ICE candidate failed: $e');
         }
@@ -3262,16 +3833,32 @@ class _CallScreenState extends State<CallScreen> {
     });
   }
 
-  Future<void> _accept() async {
-    _stopRingingFeedback();
+  Future<void> _flushPendingCandidates() async {
+    final queued = List<RTCIceCandidate>.from(pendingCandidates);
+    pendingCandidates.clear();
+    for (final candidate in queued) {
+      try {
+        await pc?.addCandidate(candidate);
+      } catch (e) {
+        debugPrint('Add queued ICE candidate failed: $e');
+      }
+    }
+  }
+
+  Future<void> accept() async {
+    if (accepted || accepting || finished) return;
+    accepting = true;
     ringTimer?.cancel();
+    await start();
+    if (finished) return;
     if (!await _setupPeer()) {
-      await _reject();
+      accepting = false;
+      await decline();
       return;
     }
     accepted = true;
     status = 'accepted';
-    if (mounted) setState(() {});
+    notifyListeners();
     try {
       final snap = await callRef.get();
       final offer = snap.data()?['offer'];
@@ -3281,6 +3868,8 @@ class _CallScreenState extends State<CallScreen> {
           o['sdp']?.toString(),
           o['type']?.toString(),
         ));
+        remoteDescriptionSet = true;
+        await _flushPendingCandidates();
       }
       _listenToCandidates();
       final answer = await pc!.createAnswer();
@@ -3291,33 +3880,38 @@ class _CallScreenState extends State<CallScreen> {
       });
     } catch (e) {
       debugPrint('Accept failed: $e');
-      await _endCall(newStatus: 'ended');
+      await endCall(newStatus: 'ended');
     }
   }
 
-  Future<void> _reject() async {
-    _stopRingingFeedback();
+  Future<void> decline({bool fromCallkit = false}) async {
+    ringTimer?.cancel();
     try {
-      await callRef.update({'status': 'rejected'});
+      if (callId != null) {
+        await callRef.update({'status': 'rejected'});
+      }
     } catch (_) {}
-    _finish(popOnly: true);
+    finish(fromCallkit: fromCallkit);
   }
 
-  Future<void> _endCall({String newStatus = 'ended'}) async {
-    if (finishing) return;
+  Future<void> endCall({
+    String newStatus = 'ended',
+    bool fromCallkit = false,
+  }) async {
+    if (finished) return;
     try {
       if (callId != null) {
         await callRef.update({'status': newStatus});
       }
     } catch (_) {}
     await _writeCallLog(newStatus);
-    _finish(popOnly: true);
+    finish(fromCallkit: fromCallkit);
   }
 
   Future<void> _writeCallLog(String endStatus) async {
-    if (!widget.isCaller || logWritten) return;
-    logWritten = true;
-    final label = widget.video
+    if (!isCaller || _logWritten || uid.isEmpty) return;
+    _logWritten = true;
+    final label = video
         ? tr('📹 ভিডিও কল', '📹 Video call')
         : tr('📞 অডিও কল', '📞 Audio call');
     final suffix = endStatus == 'missed'
@@ -3326,11 +3920,11 @@ class _CallScreenState extends State<CallScreen> {
             ? ' • ${formatDuration(elapsedSeconds)}'
             : '';
     try {
-      final members = [uid, widget.otherUid]..sort();
+      final members = [uid, otherUid]..sort();
       final batch = db.batch();
       final msgRef = db
           .collection('chats')
-          .doc(widget.chatId)
+          .doc(chatId)
           .collection('messages')
           .doc();
       batch.set(msgRef, {
@@ -3344,7 +3938,7 @@ class _CallScreenState extends State<CallScreen> {
         'deletedForEveryone': false,
       });
       batch.set(
-        db.collection('chats').doc(widget.chatId),
+        db.collection('chats').doc(chatId),
         {
           'participants': members,
           'lastMessage': '$label$suffix',
@@ -3358,10 +3952,46 @@ class _CallScreenState extends State<CallScreen> {
     }
   }
 
-  void _finish({required bool popOnly}) {
-    if (finishing) return;
-    finishing = true;
-    _stopRingingFeedback();
+  void toggleMute() {
+    muted = !muted;
+    for (final t in localStream?.getAudioTracks() ?? []) {
+      t.enabled = !muted;
+    }
+    notifyListeners();
+  }
+
+  Future<void> toggleSpeaker() async {
+    speakerOn = !speakerOn;
+    try {
+      await Helper.setSpeakerphoneOn(speakerOn);
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  void toggleCamera() {
+    cameraOn = !cameraOn;
+    for (final t in localStream?.getVideoTracks() ?? []) {
+      t.enabled = cameraOn;
+    }
+    notifyListeners();
+  }
+
+  Future<void> flipCamera() async {
+    final tracks = localStream?.getVideoTracks() ?? [];
+    if (tracks.isNotEmpty) {
+      try {
+        await Helper.switchCamera(tracks.first);
+      } catch (_) {}
+    }
+  }
+
+  /// Local teardown only. [fromCallkit] means the native call UI has
+  /// already closed itself, so we must not tell it to end again.
+  void finish({bool fromCallkit = false}) {
+    if (finished) return;
+    finished = true;
+    status = 'ended';
+    unawaited(SoundFx.stopRingback());
     ringTimer?.cancel();
     elapsedTimer?.cancel();
     callSub?.cancel();
@@ -3372,57 +4002,182 @@ class _CallScreenState extends State<CallScreen> {
     pc?.dispose();
     localRenderer.srcObject = null;
     remoteRenderer.srcObject = null;
-    if (activeCallScreenId == callId || activeCallScreenId == 'outgoing') {
-      activeCallScreenId = null;
+    if (callId != null) {
+      handledIncomingCallIds.remove(callId);
+      if (!fromCallkit) {
+        unawaited(
+          FlutterCallkitIncoming.endCall(callId!).catchError((Object e) {
+            debugPrint('endCall (callkit) failed: $e');
+          }),
+        );
+      }
     }
-    if (mounted && Navigator.canPop(context)) {
-      Navigator.pop(context);
-    }
+    CallManager.instance.clearIfSame(this);
+    notifyListeners();
   }
 
   @override
   void dispose() {
-    if (!finishing) {
-      finishing = true;
-      _stopRingingFeedback();
-      ringTimer?.cancel();
-      elapsedTimer?.cancel();
-      callSub?.cancel();
-      candidateSub?.cancel();
-      localStream?.getTracks().forEach((t) => t.stop());
-      localStream?.dispose();
-      pc?.close();
-      pc?.dispose();
-      if (activeCallScreenId == callId || activeCallScreenId == 'outgoing') {
-        activeCallScreenId = null;
-      }
-    }
     localRenderer.dispose();
     remoteRenderer.dispose();
     super.dispose();
   }
+}
 
-  String get statusText {
-    if (!widget.isCaller && !accepted) {
-      return widget.video
-          ? tr('ভিডিও কল আসছে…', 'Incoming video call…')
-          : tr('অডিও কল আসছে…', 'Incoming audio call…');
+/// Always-on-top banner while a call runs and its screen is not open.
+/// Tap to return to the call; the red button ends it.
+class OngoingCallBanner extends StatelessWidget {
+  const OngoingCallBanner({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<CallSession?>(
+      valueListenable: CallManager.instance.active,
+      builder: (context, session, _) {
+        if (session == null) return const SizedBox.shrink();
+        return ListenableBuilder(
+          listenable: session,
+          builder: (context, _) {
+            if (session.finished || session.screenVisible) {
+              return const SizedBox.shrink();
+            }
+            return SafeArea(
+              bottom: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(16),
+                    onTap: CallManager.instance.openCallScreen,
+                    child: Ink(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(16),
+                        gradient: const LinearGradient(
+                          colors: [navy, blue],
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: navy.withValues(alpha: 0.25),
+                            blurRadius: 14,
+                            offset: const Offset(0, 5),
+                          ),
+                        ],
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              session.video
+                                  ? Icons.videocam
+                                  : Icons.call,
+                              color: Colors.white,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                session.bannerText,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 14,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              tr('ফিরে যান', 'Return'),
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 12,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: () => session.endCall(),
+                              child: const CircleAvatar(
+                                radius: 17,
+                                backgroundColor: Color(0xFFC0392B),
+                                child: Icon(
+                                  Icons.call_end,
+                                  color: Colors.white,
+                                  size: 17,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+class CallScreen extends StatefulWidget {
+  final CallSession session;
+
+  const CallScreen({super.key, required this.session});
+
+  @override
+  State<CallScreen> createState() => _CallScreenState();
+}
+
+class _CallScreenState extends State<CallScreen> {
+  CallSession get session => widget.session;
+  bool _popped = false;
+
+  @override
+  void initState() {
+    super.initState();
+    session.screenVisible = true;
+    session.addListener(_onSessionChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      session.refresh();
+    });
+  }
+
+  void _onSessionChanged() {
+    if (!mounted) return;
+    if (session.finished && !_popped) {
+      _popped = true;
+      if (Navigator.canPop(context)) {
+        Navigator.pop(context);
+      }
+      return;
     }
-    switch (status) {
-      case 'connected':
-        return formatDuration(elapsedSeconds);
-      case 'accepted':
-        return tr('যুক্ত হচ্ছে…', 'Connecting…');
-      default:
-        return tr('রিং হচ্ছে…', 'Ringing…');
-    }
+    setState(() {});
+  }
+
+  @override
+  void dispose() {
+    session.removeListener(_onSessionChanged);
+    session.screenVisible = false;
+    // Leaving this screen minimises the call; it does not end it.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!session.finished) session.refresh();
+    });
+    super.dispose();
   }
 
   Widget _controlButton({
     required IconData icon,
     required String label,
     required VoidCallback onPressed,
-    Color background = const Color(0xFF2A3A42),
+    Color background = const Color(0xFF123B35),
     Color foreground = Colors.white,
     double size = 58,
   }) {
@@ -3451,9 +4206,10 @@ class _CallScreenState extends State<CallScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final incoming = !widget.isCaller && !accepted;
-    final showRemoteVideo =
-        widget.video && accepted && remoteRenderer.srcObject != null;
+    final incoming = !session.isCaller && !session.accepted;
+    final showRemoteVideo = session.video &&
+        session.accepted &&
+        session.remoteRenderer.srcObject != null;
     return Scaffold(
       backgroundColor: navy,
       body: SafeArea(
@@ -3462,7 +4218,7 @@ class _CallScreenState extends State<CallScreen> {
             if (showRemoteVideo)
               Positioned.fill(
                 child: RTCVideoView(
-                  remoteRenderer,
+                  session.remoteRenderer,
                   objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
                 ),
               ),
@@ -3471,10 +4227,20 @@ class _CallScreenState extends State<CallScreen> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    InitialAvatar(name: widget.otherName, radius: 52),
+                    Container(
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(color: blue, width: 2.5),
+                      ),
+                      child: InitialAvatar(
+                        name: session.otherName,
+                        radius: 52,
+                      ),
+                    ),
                     const SizedBox(height: 18),
                     Text(
-                      widget.otherName,
+                      session.otherName,
                       style: const TextStyle(
                         color: Colors.white,
                         fontSize: 26,
@@ -3482,7 +4248,7 @@ class _CallScreenState extends State<CallScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    Text(statusText,
+                    Text(session.statusText,
                         style: const TextStyle(
                             color: Colors.white70, fontSize: 15)),
                   ],
@@ -3495,17 +4261,31 @@ class _CallScreenState extends State<CallScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(widget.otherName,
+                    Text(session.otherName,
                         style: const TextStyle(
                             color: Colors.white,
                             fontSize: 20,
                             fontWeight: FontWeight.w700)),
-                    Text(statusText,
+                    Text(session.statusText,
                         style: const TextStyle(color: Colors.white70)),
                   ],
                 ),
               ),
-            if (widget.video && accepted && cameraOn)
+            if (!incoming)
+              Positioned(
+                top: 8,
+                left: 8,
+                child: IconButton(
+                  tooltip: tr('ছোট করুন', 'Minimise'),
+                  icon: const Icon(
+                    Icons.keyboard_arrow_down,
+                    color: Colors.white,
+                    size: 30,
+                  ),
+                  onPressed: () => Navigator.pop(context),
+                ),
+              ),
+            if (session.video && session.accepted && session.cameraOn)
               Positioned(
                 top: 16,
                 right: 16,
@@ -3514,7 +4294,7 @@ class _CallScreenState extends State<CallScreen> {
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(14),
                   child: RTCVideoView(
-                    localRenderer,
+                    session.localRenderer,
                     mirror: true,
                     objectFit:
                         RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
@@ -3534,14 +4314,15 @@ class _CallScreenState extends State<CallScreen> {
                           label: tr('কাটুন', 'Decline'),
                           background: const Color(0xFFC0392B),
                           size: 68,
-                          onPressed: _reject,
+                          onPressed: () => session.decline(),
                         ),
                         _controlButton(
-                          icon: widget.video ? Icons.videocam : Icons.call,
+                          icon:
+                              session.video ? Icons.videocam : Icons.call,
                           label: tr('ধরুন', 'Accept'),
                           background: blue,
                           size: 68,
-                          onPressed: _accept,
+                          onPressed: () => session.accept(),
                         ),
                       ],
                     )
@@ -3549,74 +4330,54 @@ class _CallScreenState extends State<CallScreen> {
                       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                       children: [
                         _controlButton(
-                          icon: muted ? Icons.mic_off : Icons.mic,
-                          label: muted
+                          icon:
+                              session.muted ? Icons.mic_off : Icons.mic,
+                          label: session.muted
                               ? tr('আনমিউট', 'Unmute')
                               : tr('মিউট', 'Mute'),
-                          background: muted ? Colors.white : const Color(0xFF2A3A42),
-                          foreground: muted ? navy : Colors.white,
-                          onPressed: () {
-                            muted = !muted;
-                            for (final t
-                                in localStream?.getAudioTracks() ?? []) {
-                              t.enabled = !muted;
-                            }
-                            setState(() {});
-                          },
+                          background: session.muted
+                              ? Colors.white
+                              : const Color(0xFF123B35),
+                          foreground: session.muted ? navy : Colors.white,
+                          onPressed: session.toggleMute,
                         ),
                         _controlButton(
-                          icon: speakerOn ? Icons.volume_up : Icons.hearing,
+                          icon: session.speakerOn
+                              ? Icons.volume_up
+                              : Icons.hearing,
                           label: tr('স্পিকার', 'Speaker'),
-                          background:
-                              speakerOn ? Colors.white : const Color(0xFF2A3A42),
-                          foreground: speakerOn ? navy : Colors.white,
-                          onPressed: () async {
-                            speakerOn = !speakerOn;
-                            try {
-                              await Helper.setSpeakerphoneOn(speakerOn);
-                            } catch (_) {}
-                            if (mounted) setState(() {});
-                          },
+                          background: session.speakerOn
+                              ? Colors.white
+                              : const Color(0xFF123B35),
+                          foreground:
+                              session.speakerOn ? navy : Colors.white,
+                          onPressed: () => session.toggleSpeaker(),
                         ),
-                        if (widget.video)
+                        if (session.video)
                           _controlButton(
-                            icon: cameraOn
+                            icon: session.cameraOn
                                 ? Icons.videocam
                                 : Icons.videocam_off,
                             label: tr('ক্যামেরা', 'Camera'),
-                            background: cameraOn
-                                ? const Color(0xFF2A3A42)
+                            background: session.cameraOn
+                                ? const Color(0xFF123B35)
                                 : Colors.white,
-                            foreground: cameraOn ? Colors.white : navy,
-                            onPressed: () {
-                              cameraOn = !cameraOn;
-                              for (final t
-                                  in localStream?.getVideoTracks() ?? []) {
-                                t.enabled = cameraOn;
-                              }
-                              setState(() {});
-                            },
+                            foreground:
+                                session.cameraOn ? Colors.white : navy,
+                            onPressed: session.toggleCamera,
                           ),
-                        if (widget.video)
+                        if (session.video)
                           _controlButton(
                             icon: Icons.cameraswitch_outlined,
                             label: tr('ঘোরান', 'Flip'),
-                            onPressed: () async {
-                              final tracks =
-                                  localStream?.getVideoTracks() ?? [];
-                              if (tracks.isNotEmpty) {
-                                try {
-                                  await Helper.switchCamera(tracks.first);
-                                } catch (_) {}
-                              }
-                            },
+                            onPressed: () => session.flipCamera(),
                           ),
                         _controlButton(
                           icon: Icons.call_end,
                           label: tr('শেষ করুন', 'End'),
                           background: const Color(0xFFC0392B),
                           size: 68,
-                          onPressed: () => _endCall(),
+                          onPressed: () => session.endCall(),
                         ),
                       ],
                     ),

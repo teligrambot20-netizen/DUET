@@ -228,6 +228,17 @@ jobs:
               '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
               '<uses-permission android:name="android.permission.CAMERA" />',
               '<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />',
+              # Incoming-call screen outside/closed app + ongoing call
+              '<uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />',
+              '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+              '<uses-permission android:name="android.permission.VIBRATE" />',
+              '<uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />',
+              '<uses-permission android:name="android.permission.DISABLE_KEYGUARD" />',
+              '<uses-permission android:name="android.permission.TURN_SCREEN_ON" />',
           ]
 
           if "<application" not in text:
@@ -240,6 +251,29 @@ jobs:
                       permission + "\n    <application",
                       1
                   )
+
+          # MainActivity: singleInstance so accepting a call reuses the
+          # running app, and show over the lock screen when it opens.
+          import re
+          def patch_activity(match):
+              tag = match.group(0)
+              if 'android:launchMode' in tag:
+                  tag = re.sub(r'android:launchMode="[^"]*"',
+                               'android:launchMode="singleInstance"', tag)
+              else:
+                  tag = tag.replace('android:name=".MainActivity"',
+                                    'android:name=".MainActivity"\n            android:launchMode="singleInstance"')
+              for attr in ('android:showWhenLocked="true"',
+                           'android:turnScreenOn="true"'):
+                  name = attr.split('=')[0]
+                  if name not in tag:
+                      tag = tag.replace('android:name=".MainActivity"',
+                                        'android:name=".MainActivity"\n            ' + attr)
+              return tag
+          text, count = re.subn(r'<activity[^>]*android:name="\.MainActivity"[^>]*>',
+                                patch_activity, text, count=1)
+          if count == 0:
+              raise SystemExit("MainActivity tag not found")
 
           manifest.write_text(text)
           print("App permissions configured.")
