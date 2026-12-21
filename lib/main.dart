@@ -3326,10 +3326,23 @@ class ProfilePage extends StatelessWidget {
 //   calls/{callId}/calleeCandidates/{autoId}  {candidate, sdpMid, sdpMLineIndex}
 // ============================================================
 
-/// Extra ICE servers (e.g. TURN) can be added here later, for example:
-/// {'urls': 'turn:example.com:3478', 'username': 'user', 'credential': 'pass'}
+/// TURN relay servers. Without TURN, calls between phones on mobile
+/// data (CGNAT / symmetric NAT) often ring and get accepted but stay
+/// stuck on "Connecting…" because no direct peer-to-peer path exists.
+/// These are the Open Relay Project's free public TURN servers
+/// (shared/public credentials — fine for now, but a private TURN
+/// account should replace them before a public launch).
 const List<Map<String, dynamic>> extraIceServers = [
-  // TURN placeholder — fill in when a TURN server is available.
+  {
+    'urls': [
+      'turn:openrelay.metered.ca:80',
+      'turn:openrelay.metered.ca:443',
+      'turn:openrelay.metered.ca:443?transport=tcp',
+      'turns:openrelay.metered.ca:443?transport=tcp',
+    ],
+    'username': 'openrelayproject',
+    'credential': 'openrelayproject',
+  },
 ];
 
 Map<String, dynamic> callIceConfig() {
@@ -3339,11 +3352,17 @@ Map<String, dynamic> callIceConfig() {
         'urls': [
           'stun:stun.l.google.com:19302',
           'stun:stun1.l.google.com:19302',
+          'stun:stun2.l.google.com:19302',
+          'stun:stun.cloudflare.com:3478',
+          'stun:openrelay.metered.ca:80',
         ],
       },
       ...extraIceServers,
     ],
     'sdpSemantics': 'unified-plan',
+    'iceCandidatePoolSize': 10,
+    'bundlePolicy': 'max-bundle',
+    'rtcpMuxPolicy': 'require',
   };
 }
 
@@ -3740,6 +3759,7 @@ class CallSession extends ChangeNotifier {
   Timer? ringTimer;
   Timer? elapsedTimer;
   Timer? disconnectTimer;
+  Timer? connectTimer;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? callSub;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? candidateSub;
   final Set<String> seenCandidates = {};
@@ -3821,6 +3841,7 @@ class CallSession extends ChangeNotifier {
   }
 
   Future<bool> _setupPeer() async {
+    unawaited(SoundFx.stopRingback());
     try {
       localStream = await navigator.mediaDevices.getUserMedia({
         'audio': true,
@@ -3901,6 +3922,15 @@ class CallSession extends ChangeNotifier {
       debugPrint('Call ICE state: $state');
       if (finished) return;
       if (state ==
+              RTCIceConnectionState.RTCIceConnectionStateConnected ||
+          state ==
+              RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+        disconnectTimer?.cancel();
+        disconnectTimer = null;
+        _onConnected();
+        return;
+      }
+      if (state ==
           RTCIceConnectionState.RTCIceConnectionStateFailed) {
         disconnectTimer?.cancel();
         if (accepted || isCaller) {
@@ -3916,7 +3946,23 @@ class CallSession extends ChangeNotifier {
     return true;
   }
 
+  /// Never sit on "Connecting…" forever: if media does not connect
+  /// shortly after the call is accepted, end with a clear message.
+  void _armConnectTimeout() {
+    connectTimer?.cancel();
+    connectTimer = Timer(const Duration(seconds: 35), () {
+      if (finished || status == 'connected') return;
+      _snack(tr(
+        'নেটওয়ার্ক সমস্যার কারণে কল যুক্ত হয়নি। ভালো ইন্টারনেটে আবার চেষ্টা করুন।',
+        'The call could not connect due to a network problem. Please try again on a better connection.',
+      ));
+      unawaited(endCall(newStatus: 'ended'));
+    });
+  }
+
   void _onConnected() {
+    connectTimer?.cancel();
+    connectTimer = null;
     unawaited(SoundFx.stopRingback());
     unawaited(SoundFx.playConnect());
     HapticFeedback.mediumImpact();
@@ -4046,6 +4092,7 @@ class CallSession extends ChangeNotifier {
           data['answer'] is Map) {
         accepted = true;
         status = 'accepted';
+        _armConnectTimeout();
         unawaited(SoundFx.stopRingback());
         ringTimer?.cancel();
         final answer = Map<String, dynamic>.from(data['answer'] as Map);
@@ -4144,6 +4191,7 @@ class CallSession extends ChangeNotifier {
     }
     accepted = true;
     status = 'accepted';
+    _armConnectTimeout();
     notifyListeners();
     try {
       final snap = await callRef.get();
@@ -4285,6 +4333,7 @@ class CallSession extends ChangeNotifier {
     ringTimer?.cancel();
     elapsedTimer?.cancel();
     disconnectTimer?.cancel();
+    connectTimer?.cancel();
     callSub?.cancel();
     candidateSub?.cancel();
     localStream?.getTracks().forEach((t) => t.stop());
