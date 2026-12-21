@@ -19,22 +19,24 @@ import 'package:path_provider/path_provider.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_callkit_incoming/entities/entities.dart';
+import 'package:image_picker/image_picker.dart';
 
-/// DUET premium design system — two colours only: bright tiya
-/// (parrot teal-green) as the signature accent on deep green-ink.
-/// Dark, calm and natural; no rainbow gradients.
-const navy = Color(0xFF0A2E2A); // deep teal-ink (call screen / gradients)
-const blue = Color(0xFF00A878); // tiya
-const tiyaBright = Color(0xFF00C48C);
-const tiyaSoft = Color(0xFF7FE3C3);
-const pale = Color(0xFF14332B); // tiya-tinted dark surface
-const inkSoft = Color(0xFF93B8AC); // muted text on dark
-const surfaceWarm = Color(0xFF071512); // app background (deep ink)
-const inkSurface = Color(0xFF0D201B); // cards / bars
-const inkSurface2 = Color(0xFF142B24); // raised surface / other bubble
-const lineSoft = Color(0xFF1E3A32); // hairlines on dark
-const textHi = Color(0xFFEDF7F2); // primary text on dark
-const danger = Color(0xFFE0524D);
+/// DUET design system — bright and clean like WhatsApp/Messenger:
+/// white and very light surfaces, vivid tiya (parrot teal-green) as
+/// the hero colour for headers, buttons, selected states and own
+/// message bubbles, crisp dark text. Full-HD colour, never dull.
+const navy = Color(0xFF075E54); // deep teal (call screen / accents)
+const blue = Color(0xFF008069); // tiya deep (headers, own bubble)
+const tiyaBright = Color(0xFF00A884); // tiya vivid (buttons, icons)
+const tiyaSoft = Color(0xFF128C7E); // tiya mid (small accent text)
+const pale = Color(0xFFE7F6F0); // light tiya tint (chips, selected)
+const inkSoft = Color(0xFF667781); // secondary text
+const surfaceWarm = Color(0xFFF0F2F5); // app background (light)
+const inkSurface = Color(0xFFFFFFFF); // cards / bars / inputs
+const inkSurface2 = Color(0xFFFFFFFF); // other bubble / dialogs
+const lineSoft = Color(0xFFE9EDEF); // hairlines
+const textHi = Color(0xFF111B21); // primary text
+const danger = Color(0xFFE53935);
 
 const String workerUrl =
     'https://duet-notifications.madrasapakapul34.workers.dev';
@@ -243,8 +245,8 @@ Future<void> showIncomingCallKit({
       textAccept: tr('ধরুন', 'Accept'),
       textDecline: tr('কাটুন', 'Decline'),
       ringtonePath: 'system_ringtone_default',
-      backgroundColor: '#071512',
-      actionColor: '#00C48C',
+      backgroundColor: '#075E54',
+      actionColor: '#25D366',
       textColor: '#ffffff',
       incomingCallNotificationChannelName: 'Incoming Call',
       missedCallNotificationChannelName: 'Missed Call',
@@ -324,6 +326,16 @@ Future<void> handleIncomingCallData(Map<String, dynamic> data) async {
   if (callerName.isEmpty) callerName = 'DUET User';
   final video = callType == 'video';
 
+  // Already accepting/accepted in this isolate: a second ring for
+  // the same call (Firestore listener racing the push, or the push
+  // racing the accept tap) must not disturb the connecting call.
+  final existing = CallManager.instance.active.value;
+  if (existing != null &&
+      existing.callId == callId &&
+      (existing.accepting || existing.accepted)) {
+    return;
+  }
+
   // A live session in this isolate is the one case where ringing a
   // second call is definitely wrong — reject as busy right away.
   final live = CallManager.instance.active.value;
@@ -345,6 +357,27 @@ Future<void> handleIncomingCallData(Map<String, dynamic> data) async {
     callerName: callerName,
     video: video,
   );
+
+  // Main isolate only: if the native call screen is already up for
+  // this call (the FCM background isolate rang it before the app
+  // launched), do not show it again — re-showing resets the native
+  // call UI right as the user taps Accept and can strand the call
+  // on "Connecting…". Just acknowledge ringing and keep the session.
+  if (navigatorKey.currentContext != null) {
+    try {
+      final native = await FlutterCallkitIncoming.activeCalls()
+          .timeout(const Duration(seconds: 2), onTimeout: () => []);
+      if (native.any((c) => c.id == callId)) {
+        unawaited(
+          db.collection('calls').doc(callId).update({
+            'calleeRinging': true,
+            'ringingAt': FieldValue.serverTimestamp(),
+          }).catchError((Object e) {}),
+        );
+        return;
+      }
+    } catch (_) {}
+  }
 
   // 1) Ring now.
   var shown = false;
@@ -880,14 +913,86 @@ String formatTime(Timestamp? timestamp) {
   return '$hour:$minute $period';
 }
 
+/// Presence is accurate only if it goes stale when the app dies:
+/// online=true plus a 30s heartbeat refreshing lastSeen; readers
+/// treat lastSeen older than 75s as offline even if the flag was
+/// left true by a killed process.
+bool isOnlineNow(Map<String, dynamic>? user) {
+  if (user == null || user['online'] != true) return false;
+  final seen = user['lastSeen'] as Timestamp?;
+  if (seen == null) return false;
+  return DateTime.now().difference(seen.toDate()) <
+      const Duration(seconds: 75);
+}
+
+bool isTypingIn(Map<String, dynamic>? user, String chatId) {
+  if (user == null || user['typingIn']?.toString() != chatId) {
+    return false;
+  }
+  final at = user['typingAt'] as Timestamp?;
+  if (at == null) return false;
+  return DateTime.now().difference(at.toDate()) <
+      const Duration(seconds: 6);
+}
+
+String formatLastSeen(Map<String, dynamic>? user) {
+  final seen = user?['lastSeen'] as Timestamp?;
+  if (seen == null) return tr('অফলাইন', 'Offline');
+  final date = seen.toDate();
+  final now = DateTime.now();
+  final today = DateTime(now.year, now.month, now.day);
+  final day = DateTime(date.year, date.month, date.day);
+  final time = formatTime(seen);
+  if (day == today) return tr('শেষ দেখা আজ $time', 'Last seen today at $time');
+  if (today.difference(day).inDays == 1) {
+    return tr('শেষ দেখা গতকাল $time', 'Last seen yesterday at $time');
+  }
+  return tr('শেষ দেখা ${date.day}/${date.month}/${date.year}',
+      'Last seen ${date.day}/${date.month}/${date.year}');
+}
+
+/// Writes my own presence. Called on launch/resume (online +
+/// heartbeat) and on pause/logout (offline immediately).
+class Presence {
+  Presence._();
+  static Timer? _heartbeat;
+
+  static Future<void> _write(bool online) async {
+    final uid = auth.currentUser?.uid;
+    if (uid == null) return;
+    try {
+      await db.collection('users').doc(uid).set({
+        'online': online,
+        'lastSeen': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint('Presence write failed: $e');
+    }
+  }
+
+  static void goOnline() {
+    unawaited(_write(true));
+    _heartbeat?.cancel();
+    _heartbeat = Timer.periodic(const Duration(seconds: 30), (_) {
+      unawaited(_write(true));
+    });
+  }
+
+  static Future<void> goOffline() async {
+    _heartbeat?.cancel();
+    _heartbeat = null;
+    await _write(false);
+  }
+}
+
 String formatDuration(int totalSeconds) {
   final minutes = totalSeconds ~/ 60;
   final seconds = totalSeconds % 60;
   return '$minutes:${seconds.toString().padLeft(2, '0')}';
 }
 
-/// Avatar with the person's initial on a deep tiya-tinted disc with
-/// a fine tiya ring — personal and calm, no rainbow palette.
+/// Avatar with the person's initial on a bright colourful disc,
+/// like WhatsApp/Messenger contact avatars.
 class InitialAvatar extends StatelessWidget {
   final String name;
   final double radius;
@@ -895,11 +1000,14 @@ class InitialAvatar extends StatelessWidget {
   const InitialAvatar({super.key, required this.name, this.radius = 22});
 
   static const tones = <Color>[
-    Color(0xFF14332B),
-    Color(0xFF173B2E),
-    Color(0xFF12302A),
-    Color(0xFF1A3A30),
-    Color(0xFF10291F),
+    Color(0xFF00A884),
+    Color(0xFF128C7E),
+    Color(0xFF2AABEE),
+    Color(0xFF7C4DFF),
+    Color(0xFFFF8A00),
+    Color(0xFFEC407A),
+    Color(0xFF06CF9C),
+    Color(0xFF5B8DEF),
   ];
 
   @override
@@ -915,18 +1023,81 @@ class InitialAvatar extends StatelessWidget {
       decoration: BoxDecoration(
         shape: BoxShape.circle,
         color: tone,
-        border: Border.all(
-            color: tiyaBright.withValues(alpha: 0.35), width: 1.2),
       ),
       alignment: Alignment.center,
       child: Text(
         initial,
         style: TextStyle(
-          color: tiyaSoft,
+          color: Colors.white,
           fontSize: radius * 0.78,
           fontWeight: FontWeight.w700,
         ),
       ),
+    );
+  }
+}
+
+/// Avatar that shows the profile photo when one is set, otherwise
+/// the colourful initial disc. Photo is stored compressed base64
+/// in users/{uid}.photoBase64 (no Firebase Storage / Blaze needed).
+class UserAvatar extends StatelessWidget {
+  final String name;
+  final String? photoBase64;
+  final double radius;
+  final bool online;
+
+  const UserAvatar({
+    super.key,
+    required this.name,
+    this.photoBase64,
+    this.radius = 22,
+    this.online = false,
+  });
+
+  static final Map<String, Uint8List> _cache = {};
+
+  static Uint8List? decode(String? value) {
+    if (value == null || value.isEmpty) return null;
+    final cached = _cache[value];
+    if (cached != null) return cached;
+    try {
+      final bytes = base64Decode(value);
+      if (_cache.length > 40) _cache.clear();
+      _cache[value] = bytes;
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = decode(photoBase64);
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        if (bytes != null)
+          CircleAvatar(
+            radius: radius,
+            backgroundImage: MemoryImage(bytes),
+          )
+        else
+          InitialAvatar(name: name, radius: radius),
+        if (online)
+          Positioned(
+            right: 0,
+            bottom: 0,
+            child: Container(
+              width: radius * 0.52,
+              height: radius * 0.52,
+              decoration: BoxDecoration(
+                color: const Color(0xFF25D366),
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.white, width: 2),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -1009,10 +1180,10 @@ class DuetApp extends StatelessWidget {
           localizationsDelegates: GlobalMaterialLocalizations.delegates,
           theme: ThemeData(
             useMaterial3: true,
-            brightness: Brightness.dark,
-            colorScheme: const ColorScheme.dark(
+            brightness: Brightness.light,
+            colorScheme: const ColorScheme.light(
               primary: tiyaBright,
-              onPrimary: Color(0xFF04241A),
+              onPrimary: Colors.white,
               secondary: blue,
               surface: inkSurface,
               onSurface: textHi,
@@ -1020,13 +1191,13 @@ class DuetApp extends StatelessWidget {
             ),
             scaffoldBackgroundColor: surfaceWarm,
             appBarTheme: const AppBarTheme(
-              backgroundColor: surfaceWarm,
-              foregroundColor: textHi,
+              backgroundColor: blue,
+              foregroundColor: Colors.white,
               elevation: 0,
               scrolledUnderElevation: 0,
               surfaceTintColor: Colors.transparent,
               titleTextStyle: TextStyle(
-                  color: textHi,
+                  color: Colors.white,
                   fontSize: 18,
                   fontWeight: FontWeight.w700),
             ),
@@ -1051,7 +1222,7 @@ class DuetApp extends StatelessWidget {
             filledButtonTheme: FilledButtonThemeData(
               style: FilledButton.styleFrom(
                 backgroundColor: tiyaBright,
-                foregroundColor: const Color(0xFF04241A),
+                foregroundColor: Colors.white,
                 textStyle: const TextStyle(
                     fontSize: 15.5, fontWeight: FontWeight.w700),
                 padding: const EdgeInsets.symmetric(
@@ -1062,10 +1233,10 @@ class DuetApp extends StatelessWidget {
               ),
             ),
             textButtonTheme: TextButtonThemeData(
-              style: TextButton.styleFrom(foregroundColor: tiyaSoft),
+              style: TextButton.styleFrom(foregroundColor: blue),
             ),
             iconButtonTheme: IconButtonThemeData(
-              style: IconButton.styleFrom(foregroundColor: textHi),
+              style: IconButton.styleFrom(),
             ),
             inputDecorationTheme: InputDecorationTheme(
               filled: true,
@@ -1097,11 +1268,11 @@ class DuetApp extends StatelessWidget {
                   fontWeight: FontWeight.w600),
               subtitleTextStyle:
                   TextStyle(color: inkSoft, fontSize: 13),
-              iconColor: tiyaSoft,
+              iconColor: blue,
             ),
             dividerTheme: const DividerThemeData(color: lineSoft),
             dialogTheme: DialogThemeData(
-              backgroundColor: inkSurface2,
+              backgroundColor: Colors.white,
               shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(24)),
               titleTextStyle: const TextStyle(
@@ -1127,8 +1298,8 @@ class DuetApp extends StatelessWidget {
               },
             ),
             snackBarTheme: SnackBarThemeData(
-              backgroundColor: inkSurface2,
-              contentTextStyle: const TextStyle(color: textHi),
+              backgroundColor: const Color(0xFF1F2C34),
+              contentTextStyle: const TextStyle(color: Colors.white),
               behavior: SnackBarBehavior.floating,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(14),
@@ -1374,7 +1545,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   shape: BoxShape.circle,
                   gradient: RadialGradient(
                     colors: [
-                      tiyaBright.withValues(alpha: 0.16),
+                      tiyaBright.withValues(alpha: 0.22),
                       tiyaBright.withValues(alpha: 0),
                     ],
                   ),
@@ -1403,7 +1574,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     Text(
                       tr('কথা হোক মন খুলে', 'Talk freely, from the heart'),
                       style: const TextStyle(
-                          color: tiyaSoft,
+                          color: blue,
                           fontSize: 14.5,
                           fontWeight: FontWeight.w600),
                     ),
@@ -1474,7 +1645,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                 height: 22,
                                 width: 22,
                                 child: CircularProgressIndicator(
-                                  color: Color(0xFF04241A),
+                                  color: Colors.white,
                                   strokeWidth: 2.4,
                                 ),
                               )
@@ -1542,6 +1713,7 @@ class _HomeScreenState extends State<HomeScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    Presence.goOnline();
     _listenForIncomingCalls();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkFullScreenPermission();
@@ -1554,7 +1726,11 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      Presence.goOnline();
       unawaited(CallManager.instance.reconcileStaleCalls());
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(Presence.goOffline());
     }
   }
 
@@ -1645,6 +1821,7 @@ class _HomeScreenState extends State<HomeScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     incomingCallSub?.cancel();
+    unawaited(Presence.goOffline());
     super.dispose();
   }
 
@@ -1661,8 +1838,16 @@ class _HomeScreenState extends State<HomeScreen>
         bottom: false,
         child: Column(
           children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                  colors: [blue, tiyaBright],
+                ),
+              ),
               child: Row(
                 children: [
                   const DuetMark(size: 36),
@@ -1670,7 +1855,7 @@ class _HomeScreenState extends State<HomeScreen>
                   const Text(
                     'DUET',
                     style: TextStyle(
-                      color: textHi,
+                      color: Colors.white,
                       fontSize: 21,
                       fontWeight: FontWeight.w900,
                       letterSpacing: 3.5,
@@ -1681,9 +1866,8 @@ class _HomeScreenState extends State<HomeScreen>
                     padding: const EdgeInsets.symmetric(
                         horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
-                      color: pale,
+                      color: Colors.white.withValues(alpha: 0.18),
                       borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: lineSoft),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -1692,18 +1876,32 @@ class _HomeScreenState extends State<HomeScreen>
                           width: 7,
                           height: 7,
                           decoration: const BoxDecoration(
-                              color: tiyaBright,
+                              color: Color(0xFF25D366),
                               shape: BoxShape.circle),
                         ),
                         const SizedBox(width: 6),
                         Text(tr('অনলাইন', 'Online'),
                             style: const TextStyle(
-                                color: tiyaSoft,
+                                color: Colors.white,
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w700)),
                       ],
                     ),
                   ),
+                ],
+              ),
+            ),
+            Container(
+              width: double.infinity,
+              color: blue,
+              child: Row(
+                children: [
+                  _topTab(0, Icons.chat_bubble_rounded,
+                      tr('চ্যাট', 'Chats')),
+                  _topTab(1, Icons.people_alt_rounded,
+                      tr('কন্টাক্ট', 'Contacts')),
+                  _topTab(2, Icons.person_rounded,
+                      tr('প্রোফাইল', 'Profile')),
                 ],
               ),
             ),
@@ -1714,69 +1912,41 @@ class _HomeScreenState extends State<HomeScreen>
           ],
         ),
       ),
-      bottomNavigationBar: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(22, 6, 22, 14),
-          child: Container(
-            padding: const EdgeInsets.all(6),
-            decoration: BoxDecoration(
-              color: inkSurface,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: lineSoft),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.35),
-                  blurRadius: 24,
-                  offset: const Offset(0, 10),
-                ),
-              ],
-            ),
-            child: Row(
-              children: [
-                _navItem(0, Icons.chat_bubble_rounded,
-                    tr('চ্যাট', 'Chats')),
-                _navItem(1, Icons.people_alt_rounded,
-                    tr('কন্টাক্ট', 'Contacts')),
-                _navItem(2, Icons.person_rounded,
-                    tr('প্রোফাইল', 'Profile')),
-              ],
-            ),
-          ),
-        ),
-      ),
     );
   }
 
-  Widget _navItem(int index, IconData icon, String label) {
+  Widget _topTab(int index, IconData icon, String label) {
     final selected = selectedTab == index;
     return Expanded(
-      child: GestureDetector(
+      child: InkWell(
         onTap: () => setState(() => selectedTab = index),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 240),
-          curve: Curves.easeOut,
-          padding: const EdgeInsets.symmetric(vertical: 9),
+        child: Container(
+          padding: const EdgeInsets.only(top: 10, bottom: 8),
           decoration: BoxDecoration(
-            color: selected ? tiyaBright : Colors.transparent,
-            borderRadius: BorderRadius.circular(999),
+            border: Border(
+              bottom: BorderSide(
+                color: selected ? Colors.white : Colors.transparent,
+                width: 3,
+              ),
+            ),
           ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Icon(icon,
-                  size: 20,
+                  size: 19,
                   color: selected
-                      ? const Color(0xFF04241A)
-                      : inkSoft),
-              if (selected) ...[
-                const SizedBox(width: 6),
-                Text(label,
-                    style: const TextStyle(
-                        color: Color(0xFF04241A),
-                        fontSize: 13,
-                        fontWeight: FontWeight.w800)),
-              ],
+                      ? Colors.white
+                      : Colors.white.withValues(alpha: 0.65)),
+              const SizedBox(width: 6),
+              Text(label,
+                  style: TextStyle(
+                      color: selected
+                          ? Colors.white
+                          : Colors.white.withValues(alpha: 0.65),
+                      fontSize: 13.5,
+                      fontWeight:
+                          selected ? FontWeight.w800 : FontWeight.w600)),
             ],
           ),
         ),
@@ -1805,9 +1975,9 @@ class NetworkStatusBar extends StatelessWidget {
           width: double.infinity,
           margin: const EdgeInsets.fromLTRB(16, 8, 16, 2),
           decoration: BoxDecoration(
-            color: const Color(0xFF2A2113),
+            color: const Color(0xFFFFF3CD),
             borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: const Color(0xFF4A3A1A)),
+            border: Border.all(color: const Color(0xFFFFE08A)),
           ),
           padding: const EdgeInsets.symmetric(
             vertical: 7,
@@ -1816,7 +1986,7 @@ class NetworkStatusBar extends StatelessWidget {
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Icon(Icons.wifi_off_rounded, size: 16, color: Color(0xFFE8C87A)),
+              const Icon(Icons.wifi_off_rounded, size: 16, color: Color(0xFF8A6D00)),
               const SizedBox(width: 7),
               Text(
                 tr(
@@ -1824,7 +1994,7 @@ class NetworkStatusBar extends StatelessWidget {
                   'Offline — changes will sync when connected',
                 ),
                 style: const TextStyle(
-                    fontSize: 12, color: Color(0xFFE8C87A)),
+                    fontSize: 12, color: Color(0xFF8A6D00)),
               ),
             ],
           ),
@@ -1941,99 +2111,234 @@ class ChatsPage extends StatelessWidget {
                     return const SizedBox.shrink();
                   }
 
-                  return FutureBuilder<
+                  final chatId = docs[index].id;
+                  return StreamBuilder<
                       DocumentSnapshot<Map<String, dynamic>>>(
-                    future: db.collection('users').doc(otherUid).get(),
+                    stream:
+                        db.collection('users').doc(otherUid).snapshots(),
                     builder: (context, userSnapshot) {
                       final user = userSnapshot.data?.data();
-                      final name = user?['name'] ?? 'DUET User';
-
-                      return RepaintBoundary(
-                        child: Container(
-                        margin: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: inkSurface,
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: lineSoft),
-                        ),
-                        child: ListTile(
-                          contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 14, vertical: 5),
-                          leading: InitialAvatar(name: name, radius: 25),
-                          title: Text(
-                            name,
-                            style: const TextStyle(
-                              color: textHi,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 16,
-                            ),
-                          ),
-                          subtitle: Text(
-                            chat['lastMessage'] ??
-                                tr('চ্যাট শুরু করুন', 'Start chatting'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: inkSoft, fontSize: 13),
-                          ),
-                          trailing: Text(
-                            formatTime(chat['updatedAt'] as Timestamp?),
-                            style: const TextStyle(
-                                color: tiyaSoft,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600),
-                          ),
-                          onTap: () {
-                            openChatRoom(context, otherUid, name);
-                          },
-                          onLongPress: () {
-                            showModalBottomSheet<void>(
-                              context: context,
-                              showDragHandle: true,
-                              builder: (sheetContext) => SafeArea(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
+                      final name = user?['name']?.toString() ?? 'DUET User';
+                      final online = isOnlineNow(user);
+                      final typing = isTypingIn(user, chatId);
+                      return StreamBuilder<
+                          QuerySnapshot<Map<String, dynamic>>>(
+                        stream: db
+                            .collection('chats')
+                            .doc(chatId)
+                            .collection('messages')
+                            .orderBy('createdAt')
+                            .snapshots(),
+                        builder: (context, msgSnapshot) {
+                          final msgs = msgSnapshot.data?.docs ?? [];
+                          var unread = 0;
+                          final undelivered = <DocumentReference<
+                              Map<String, dynamic>>>[];
+                          for (final doc in msgs) {
+                            final d = doc.data();
+                            if (d['senderId'] == uid) continue;
+                            if (d['deletedForEveryone'] == true) continue;
+                            final deletedFor =
+                                List<String>.from(d['deletedFor'] ?? []);
+                            if (deletedFor.contains(uid)) continue;
+                            final readBy =
+                                List<String>.from(d['readBy'] ?? []);
+                            if (!readBy.contains(uid)) unread++;
+                            final delivered =
+                                List<String>.from(d['deliveredTo'] ?? []);
+                            if (!delivered.contains(uid)) {
+                              undelivered.add(doc.reference);
+                            }
+                          }
+                          if (undelivered.isNotEmpty) {
+                            // Recipient app is open: mark delivered so
+                            // the sender's tick turns double exactly.
+                            WidgetsBinding.instance
+                                .addPostFrameCallback((_) async {
+                              try {
+                                final batch = db.batch();
+                                for (final ref in undelivered.take(400)) {
+                                  batch.update(ref, {
+                                    'deliveredTo':
+                                        FieldValue.arrayUnion([uid]),
+                                  });
+                                }
+                                await batch.commit();
+                              } catch (_) {}
+                            });
+                          }
+                          Map<String, dynamic>? last;
+                          if (msgs.isNotEmpty) last = msgs.last.data();
+                          final lastMine = last?['senderId'] == uid;
+                          final lastSeenTick = lastMine &&
+                              List<String>.from(last?['readBy'] ?? [])
+                                  .contains(otherUid);
+                          final lastDelivered = lastMine &&
+                              List<String>.from(
+                                      last?['deliveredTo'] ?? [])
+                                  .contains(otherUid);
+                          final subtitle = typing
+                              ? tr('টাইপ করছে…', 'typing…')
+                              : online
+                                  ? tr('অনলাইন', 'Online')
+                                  : (chat['lastMessage']?.toString() ??
+                                      tr('চ্যাট শুরু করুন',
+                                          'Start chatting'));
+                          return RepaintBoundary(
+                            child: Container(
+                              margin: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: inkSurface,
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(color: lineSoft),
+                              ),
+                              child: ListTile(
+                                contentPadding:
+                                    const EdgeInsets.symmetric(
+                                        horizontal: 14, vertical: 5),
+                                leading: UserAvatar(
+                                  name: name,
+                                  photoBase64:
+                                      user?['photoBase64']?.toString(),
+                                  radius: 25,
+                                  online: online,
+                                ),
+                                title: Text(
+                                  name,
+                                  style: TextStyle(
+                                    color: textHi,
+                                    fontWeight: unread > 0
+                                        ? FontWeight.w800
+                                        : FontWeight.w700,
+                                    fontSize: 16,
+                                  ),
+                                ),
+                                subtitle: Row(
                                   children: [
-                                    ListTile(
-                                      leading: const Icon(Icons.chat_bubble_rounded, color: tiyaBright),
-                                      title: Text(tr('চ্যাট খুলুন', 'Open chat')),
-                                      onTap: () {
-                                        Navigator.pop(sheetContext);
-                                        openChatRoom(context, otherUid, name);
-                                      },
-                                    ),
-                                    ListTile(
-                                      leading: const Icon(Icons.call_rounded, color: tiyaBright),
-                                      title: Text(tr('অডিও কল', 'Audio call')),
-                                      onTap: () {
-                                        Navigator.pop(sheetContext);
-                                        startOutgoingCall(context,
-                                            otherUid: otherUid,
-                                            otherName: name,
-                                            video: false);
-                                      },
-                                    ),
-                                    ListTile(
-                                      leading: const Icon(Icons.videocam_rounded, color: tiyaBright),
-                                      title: Text(tr('ভিডিও কল', 'Video call')),
-                                      onTap: () {
-                                        Navigator.pop(sheetContext);
-                                        startOutgoingCall(context,
-                                            otherUid: otherUid,
-                                            otherName: name,
-                                            video: true);
-                                      },
+                                    if (lastMine && !typing) ...[
+                                      Icon(
+                                        lastDelivered || lastSeenTick
+                                            ? Icons.done_all
+                                            : Icons.check,
+                                        size: 15,
+                                        color: lastSeenTick
+                                            ? const Color(0xFF53BDEB)
+                                            : inkSoft,
+                                      ),
+                                      const SizedBox(width: 4),
+                                    ],
+                                    Expanded(
+                                      child: Text(
+                                        subtitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                            color: typing || online
+                                                ? blue
+                                                : inkSoft,
+                                            fontSize: 13,
+                                            fontWeight: typing ||
+                                                    unread > 0
+                                                ? FontWeight.w700
+                                                : FontWeight.w400),
+                                      ),
                                     ),
                                   ],
                                 ),
+                                trailing: Column(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.center,
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.end,
+                                  children: [
+                                    Text(
+                                      formatTime(chat['updatedAt']
+                                          as Timestamp?),
+                                      style: TextStyle(
+                                          color:
+                                              unread > 0 ? blue : inkSoft,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    if (unread > 0)
+                                      Container(
+                                        padding:
+                                            const EdgeInsets.symmetric(
+                                                horizontal: 7,
+                                                vertical: 2),
+                                        decoration: const BoxDecoration(
+                                          color: Color(0xFF25D366),
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: Text(
+                                          unread > 99
+                                              ? '99+'
+                                              : '$unread',
+                                          style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 11,
+                                              fontWeight:
+                                                  FontWeight.w800),
+                                        ),
+                                      )
+                                    else
+                                      const SizedBox(height: 16),
+                                  ],
+                                ),
+                                onTap: () {
+                                  openChatRoom(context, otherUid, name);
+                                },
+                                onLongPress: () {
+                                  showModalBottomSheet<void>(
+                                    context: context,
+                                    showDragHandle: true,
+                                    builder: (sheetContext) => SafeArea(
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          ListTile(
+                                            leading: const Icon(Icons.chat_bubble_rounded, color: tiyaBright),
+                                            title: Text(tr('চ্যাট খুলুন', 'Open chat')),
+                                            onTap: () {
+                                              Navigator.pop(sheetContext);
+                                              openChatRoom(context, otherUid, name);
+                                            },
+                                          ),
+                                          ListTile(
+                                            leading: const Icon(Icons.call_rounded, color: tiyaBright),
+                                            title: Text(tr('অডিও কল', 'Audio call')),
+                                            onTap: () {
+                                              Navigator.pop(sheetContext);
+                                              startOutgoingCall(context,
+                                                  otherUid: otherUid,
+                                                  otherName: name,
+                                                  video: false);
+                                            },
+                                          ),
+                                          ListTile(
+                                            leading: const Icon(Icons.videocam_rounded, color: tiyaBright),
+                                            title: Text(tr('ভিডিও কল', 'Video call')),
+                                            onTap: () {
+                                              Navigator.pop(sheetContext);
+                                              startOutgoingCall(context,
+                                                  otherUid: otherUid,
+                                                  otherName: name,
+                                                  video: true);
+                                            },
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
                               ),
-                            );
-                          },
-                        ),
-                        ),
+                            ),
+                          );
+                        },
                       );
                     },
                   );
@@ -2155,20 +2460,22 @@ class _ContactsPageState extends State<ContactsPage> {
               width: double.infinity,
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: const Color(0xFF2B1718),
+                color: const Color(0xFFFFE8E8),
                 borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: const Color(0xFF4A2326)),
+                border: Border.all(color: const Color(0xFFFFC9C9)),
               ),
               child: Text(
                 errorText!,
-                style: const TextStyle(color: Color(0xFFF0A9A6)),
+                style: const TextStyle(color: Color(0xFFB3261E)),
               ),
             ),
           if (foundUser != null)
             Card(
               child: ListTile(
-                leading: InitialAvatar(
+                leading: UserAvatar(
                   name: foundUser!['name']?.toString() ?? 'DUET User',
+                  photoBase64: foundUser!['photoBase64']?.toString(),
+                  online: isOnlineNow(foundUser),
                 ),
                 title: Text(foundUser!['name'] ?? 'DUET User'),
                 subtitle: Text(foundUser!['phone'] ?? ''),
@@ -2279,6 +2586,30 @@ class _ChatRoomState extends State<ChatRoom> {
   final AudioRecorder recorder = AudioRecorder();
   final AudioPlayer voicePlayer = AudioPlayer();
   bool hasText = false;
+  DateTime? _lastTypingWrite;
+  bool _typingSent = false;
+
+  /// Typing indicator lives on my own users doc (typingIn/typingAt)
+  /// so no chat-doc field whitelist is involved. Throttled writes.
+  void _setTyping(bool typing) {
+    final now = DateTime.now();
+    if (typing &&
+        _typingSent &&
+        _lastTypingWrite != null &&
+        now.difference(_lastTypingWrite!) <
+            const Duration(seconds: 3)) {
+      return;
+    }
+    if (!typing && !_typingSent) return;
+    _typingSent = typing;
+    _lastTypingWrite = now;
+    unawaited(
+      db.collection('users').doc(uid).set({
+        'typingIn': typing ? widget.chatId : '',
+        'typingAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true)).catchError((Object e) {}),
+    );
+  }
   bool isRecording = false;
   bool isUploadingVoice = false;
   int recordSeconds = 0;
@@ -2439,6 +2770,7 @@ class _ChatRoomState extends State<ChatRoom> {
     if (text.isEmpty) return;
 
     controller.clear();
+    _setTyping(false);
 
     try {
       final members = [uid, widget.otherUid]..sort();
@@ -2755,7 +3087,7 @@ class _ChatRoomState extends State<ChatRoom> {
             backgroundColor: mine ? Colors.white : tiyaBright,
             child: Icon(
               playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-              color: mine ? blue : const Color(0xFF04241A),
+              color: mine ? blue : Colors.white,
               size: 24,
             ),
           ),
@@ -3139,11 +3471,11 @@ class _ChatRoomState extends State<ChatRoom> {
                 ? const LinearGradient(
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
-                    colors: [Color(0xFF00B383), blue],
+                    colors: [tiyaBright, blue],
                   )
                 : null,
             color: selected
-                ? pale
+                ? navy
                 : mine
                     ? null
                     : inkSurface2,
@@ -3160,7 +3492,7 @@ class _ChatRoomState extends State<ChatRoom> {
                     : Border.all(color: lineSoft),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withValues(alpha: 0.18),
+                color: Colors.black.withValues(alpha: 0.07),
                 blurRadius: 8,
                 offset: const Offset(0, 3),
               ),
@@ -3233,7 +3565,7 @@ class _ChatRoomState extends State<ChatRoom> {
                 const Text(
                   'Seen',
                   style: TextStyle(
-                    color: Color(0xFFB9F0DC),
+                    color: Color(0xFF9BE7FF),
                     fontSize: 10,
                   ),
                 ),
@@ -3259,6 +3591,7 @@ class _ChatRoomState extends State<ChatRoom> {
 
     controller.addListener(() {
       final nowHasText = controller.text.trim().isNotEmpty;
+      _setTyping(nowHasText);
       if (nowHasText != hasText && mounted) {
         setState(() => hasText = nowHasText);
       }
@@ -3288,6 +3621,7 @@ class _ChatRoomState extends State<ChatRoom> {
 
   @override
   void dispose() {
+    _setTyping(false);
     scrollController.removeListener(onScroll);
     recordTimer?.cancel();
     for (final sub in voiceSubscriptions) {
@@ -3303,6 +3637,7 @@ class _ChatRoomState extends State<ChatRoom> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: const Color(0xFFECE5DD),
       appBar: AppBar(
         leading: selectedMessageIds.isNotEmpty
             ? IconButton(
@@ -3314,29 +3649,66 @@ class _ChatRoomState extends State<ChatRoom> {
             : null,
         title: selectedMessageIds.isNotEmpty
             ? Text('${selectedMessageIds.length} selected')
-            : Row(
-                children: [
-                  InitialAvatar(name: widget.otherName, radius: 19),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      widget.otherName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: textHi,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w700,
+            : StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                stream:
+                    db.collection('users').doc(widget.otherUid).snapshots(),
+                builder: (context, snapshot) {
+                  final user = snapshot.data?.data();
+                  final name =
+                      user?['name']?.toString() ?? widget.otherName;
+                  final online = isOnlineNow(user);
+                  final typing = isTypingIn(user, widget.chatId);
+                  final subtitle = typing
+                      ? tr('টাইপ করছে…', 'typing…')
+                      : online
+                          ? tr('অনলাইন', 'Online')
+                          : formatLastSeen(user);
+                  return Row(
+                    children: [
+                      UserAvatar(
+                        name: name,
+                        photoBase64: user?['photoBase64']?.toString(),
+                        radius: 19,
+                        online: online,
                       ),
-                    ),
-                  ),
-                ],
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: Colors.white
+                                    .withValues(alpha: 0.85),
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
         actions: [
           if (selectedMessageIds.isEmpty) ...[
             IconButton(
               tooltip: tr('অডিও কল', 'Audio call'),
-              icon: const Icon(Icons.call_rounded, color: tiyaBright),
+              icon: const Icon(Icons.call_rounded, color: Colors.white),
               onPressed: () => startOutgoingCall(context,
                   otherUid: widget.otherUid,
                   otherName: widget.otherName,
@@ -3344,7 +3716,7 @@ class _ChatRoomState extends State<ChatRoom> {
             ),
             IconButton(
               tooltip: tr('ভিডিও কল', 'Video call'),
-              icon: const Icon(Icons.videocam_rounded, color: tiyaBright),
+              icon: const Icon(Icons.videocam_rounded, color: Colors.white),
               onPressed: () => startOutgoingCall(context,
                   otherUid: widget.otherUid,
                   otherName: widget.otherName,
@@ -3405,8 +3777,20 @@ class _ChatRoomState extends State<ChatRoom> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        InitialAvatar(
-                            name: widget.otherName, radius: 34),
+                        StreamBuilder<
+                            DocumentSnapshot<Map<String, dynamic>>>(
+                          stream: db
+                              .collection('users')
+                              .doc(widget.otherUid)
+                              .snapshots(),
+                          builder: (context, snap) => UserAvatar(
+                            name: widget.otherName,
+                            photoBase64: snap.data
+                                ?.data()?['photoBase64']
+                                ?.toString(),
+                            radius: 34,
+                          ),
+                        ),
                         const SizedBox(height: 14),
                         Text(
                           widget.otherName,
@@ -3523,7 +3907,7 @@ class _ChatRoomState extends State<ChatRoom> {
                               onPressed: stopAndSendRecording,
                               icon: const Icon(
                                 Icons.send_rounded,
-                                color: Color(0xFF04241A),
+                                color: Colors.white,
                                 size: 20,
                               ),
                             ),
@@ -3597,7 +3981,7 @@ class _ChatRoomState extends State<ChatRoom> {
                                   height: 20,
                                   width: 20,
                                   child: CircularProgressIndicator(
-                                    color: Color(0xFF04241A),
+                                    color: Colors.white,
                                     strokeWidth: 2.4,
                                   ),
                                 )
@@ -3615,7 +3999,7 @@ class _ChatRoomState extends State<ChatRoom> {
                                     hasText
                                         ? Icons.send_rounded
                                         : Icons.mic_none_rounded,
-                                    color: const Color(0xFF04241A),
+                                    color: Colors.white,
                                   ),
                                 ),
                           ),
@@ -3804,115 +4188,340 @@ class _CallAlertsCardState extends State<CallAlertsCard>
 class ProfilePage extends StatelessWidget {
   const ProfilePage({super.key});
 
+  Future<void> _pickPhoto(BuildContext context) async {
+    try {
+      final picker = ImagePicker();
+      final picked = await picker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 256,
+        maxHeight: 256,
+        imageQuality: 70,
+      );
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      final encoded = base64Encode(bytes);
+      // Stored in the users doc (no Firebase Storage/Blaze), so it
+      // must stay small: 256px JPEG is normally well under this cap.
+      if (encoded.length > 150 * 1024) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(tr(
+                'ছবিটা বেশি বড়। অন্য ছবি বেছে নিন।',
+                'That photo is too large. Please choose another.',
+              )),
+            ),
+          );
+        }
+        return;
+      }
+      final uid = auth.currentUser!.uid;
+      await db.collection('users').doc(uid).set(
+        {'photoBase64': encoded},
+        SetOptions(merge: true),
+      );
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(tr(
+              'প্রোফাইল ছবি বদলে গেছে।',
+              'Profile photo updated.',
+            )),
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint('Profile photo pick failed: $e');
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(tr(
+              'ছবি বদলানো যায়নি। আবার চেষ্টা করুন।',
+              'Could not change the photo. Please try again.',
+            )),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _photoOptions(
+      BuildContext context, bool hasPhoto) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library_rounded,
+                  color: tiyaBright),
+              title: Text(tr('গ্যালারি থেকে ছবি বেছে নিন',
+                  'Choose photo from gallery')),
+              onTap: () => Navigator.pop(sheetContext, 'pick'),
+            ),
+            if (hasPhoto)
+              ListTile(
+                leading: const Icon(Icons.delete_outline_rounded,
+                    color: danger),
+                title: Text(
+                  tr('ছবি মুছে ফেলুন', 'Remove photo'),
+                  style: const TextStyle(color: danger),
+                ),
+                onTap: () => Navigator.pop(sheetContext, 'remove'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!context.mounted || action == null) return;
+    if (action == 'pick') {
+      await _pickPhoto(context);
+    } else if (action == 'remove') {
+      final uid = auth.currentUser!.uid;
+      await db.collection('users').doc(uid).set(
+        {'photoBase64': ''},
+        SetOptions(merge: true),
+      );
+    }
+  }
+
+  Future<void> _editName(BuildContext context, String current) async {
+    final controller = TextEditingController(text: current);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(tr('নাম বদলান', 'Edit name')),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: InputDecoration(
+            hintText: tr('আপনার নাম', 'Your name'),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(tr('বাতিল', 'Cancel')),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.pop(dialogContext, controller.text.trim()),
+            child: Text(tr('সেভ', 'Save')),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (name == null || name.isEmpty) return;
+    final uid = auth.currentUser!.uid;
+    await db.collection('users').doc(uid).set(
+      {'name': name},
+      SetOptions(merge: true),
+    );
+  }
+
+  Future<void> _changePassword(
+      BuildContext context, String phone) async {
+    final currentController = TextEditingController();
+    final newController = TextEditingController();
+    final confirmController = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(tr('পাসওয়ার্ড বদলান', 'Change password')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: currentController,
+              obscureText: true,
+              decoration: InputDecoration(
+                hintText: tr('বর্তমান পাসওয়ার্ড', 'Current password'),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: newController,
+              obscureText: true,
+              decoration: InputDecoration(
+                hintText:
+                    tr('নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)',
+                        'New password (at least 6 characters)'),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: confirmController,
+              obscureText: true,
+              decoration: InputDecoration(
+                hintText:
+                    tr('নতুন পাসওয়ার্ড আবার লিখুন',
+                        'Confirm new password'),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: Text(tr('বাতিল', 'Cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(tr('বদলান', 'Change')),
+          ),
+        ],
+      ),
+    );
+    final current = currentController.text;
+    final next = newController.text;
+    final confirm = confirmController.text;
+    currentController.dispose();
+    newController.dispose();
+    confirmController.dispose();
+    if (ok != true || !context.mounted) return;
+    void show(String message) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(message)));
+      }
+    }
+
+    if (next.length < 6) {
+      show(tr('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।',
+          'Password must be at least 6 characters.'));
+      return;
+    }
+    if (next != confirm) {
+      show(tr('দুটি নতুন পাসওয়ার্ড মিলছে না।',
+          'The new passwords do not match.'));
+      return;
+    }
+    try {
+      final user = auth.currentUser!;
+      final credential = EmailAuthProvider.credential(
+        email: loginEmail(cleanPhone(phone)),
+        password: current,
+      );
+      await user.reauthenticateWithCredential(credential);
+      await user.updatePassword(next);
+      show(tr('পাসওয়ার্ড বদলে গেছে।', 'Password changed.'));
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'wrong-password' ||
+          e.code == 'invalid-credential') {
+        show(tr('বর্তমান পাসওয়ার্ড ভুল।',
+            'Current password is incorrect.'));
+      } else {
+        show(e.message ?? 'Password error.');
+      }
+    } catch (e) {
+      show(tr('পাসওয়ার্ড বদলানো যায়নি: $e',
+          'Could not change password: $e'));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final uid = auth.currentUser!.uid;
 
-    return FutureBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-      future: db.collection('users').doc(uid).get(),
+    return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+      stream: db.collection('users').doc(uid).snapshots(),
       builder: (context, snapshot) {
         final user = snapshot.data?.data();
         final name = user?['name']?.toString() ?? 'DUET User';
+        final phone = user?['phone']?.toString() ?? '';
+        final photo = user?['photoBase64']?.toString();
+        final hasPhoto = photo != null && photo.isNotEmpty;
 
         return ListView(
           padding: const EdgeInsets.fromLTRB(18, 16, 18, 28),
           children: [
-            SectionTitle(title: tr('প্রোফাইল', 'Profile')),
+            SectionTitle(title: tr('প্রোফাইল ও সেটিংস', 'Profile & Settings')),
             const SizedBox(height: 16),
-            Container(
-              padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(26),
-                gradient: const LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [Color(0xFF0E3A2E), Color(0xFF0A2E2A)],
-                ),
-                border: Border.all(
-                    color: tiyaBright.withValues(alpha: 0.25)),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 68,
-                    height: 68,
-                    decoration: const BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [tiyaBright, blue],
-                      ),
-                    ),
-                    alignment: Alignment.center,
-                    child: Text(
-                      name.trim().isEmpty
-                          ? 'D'
-                          : name.trim().characters.first.toUpperCase(),
-                      style: const TextStyle(
-                        color: Color(0xFF04241A),
-                        fontSize: 28,
-                        fontWeight: FontWeight.w900,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          name,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 21,
-                            fontWeight: FontWeight.w700,
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                    horizontal: 16, vertical: 14),
+                child: Row(
+                  children: [
+                    InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: () => _photoOptions(context, hasPhoto),
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          UserAvatar(
+                            name: name,
+                            photoBase64: photo,
+                            radius: 34,
                           ),
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          user?['phone']?.toString() ?? '',
-                          style: const TextStyle(color: tiyaSoft),
-                        ),
-                      ],
+                          Positioned(
+                            right: -2,
+                            bottom: -2,
+                            child: Container(
+                              padding: const EdgeInsets.all(5),
+                              decoration: const BoxDecoration(
+                                color: tiyaBright,
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(
+                                  Icons.camera_alt_rounded,
+                                  size: 14,
+                                  color: Colors.white),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            name,
+                            style: const TextStyle(
+                              color: textHi,
+                              fontSize: 19,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(phone,
+                              style: const TextStyle(color: inkSoft)),
+                          const SizedBox(height: 4),
+                          Text(
+                            tr('ছবিতে চাপ দিলে প্রোফাইল ছবি বদলাবে',
+                                'Tap the photo to change it'),
+                            style: const TextStyle(
+                                color: blue, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-            const SizedBox(height: 26),
-            Text(
-              tr('কল অ্যালার্ট', 'Call alerts'),
-              style: const TextStyle(
-                fontSize: 17,
-                fontWeight: FontWeight.w800,
-                color: textHi,
-              ),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              tr('অ্যাপ বন্ধ থাকলেও কল আসার জন্য তিনটিই সবুজ থাকতে হবে।',
-                  'All three must be green for calls to arrive when the app is closed.'),
-              style: const TextStyle(color: inkSoft, fontSize: 12.5),
-            ),
-            const SizedBox(height: 10),
-            const CallAlertsCard(),
-            const SizedBox(height: 26),
-            Text(
-              tr('সেটিংস', 'Settings'),
-              style: const TextStyle(
-                fontSize: 17,
-                fontWeight: FontWeight.w800,
-                color: textHi,
-              ),
-            ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 18),
             Card(
               child: Column(
                 children: [
                   ListTile(
-                    leading:
-                        const Icon(Icons.language_rounded, color: tiyaBright),
+                    leading: const Icon(Icons.person_rounded,
+                        color: tiyaBright),
+                    title: Text(tr('নাম বদলান', 'Edit name')),
+                    subtitle: Text(name),
+                    trailing: const Icon(Icons.chevron_right_rounded,
+                        color: inkSoft),
+                    onTap: () => _editName(context, name),
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(Icons.language_rounded,
+                        color: tiyaBright),
                     title: Text(tr('অ্যাপের ভাষা', 'App language')),
                     subtitle: Text(
                       appLocale.value.languageCode == 'bn'
@@ -3939,38 +4548,53 @@ class ProfilePage extends StatelessWidget {
                       },
                     ),
                   ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(Icons.lock_rounded,
+                        color: tiyaBright),
+                    title:
+                        Text(tr('পাসওয়ার্ড বদলান', 'Change password')),
+                    trailing: const Icon(Icons.chevron_right_rounded,
+                        color: inkSoft),
+                    onTap: () => _changePassword(context, phone),
+                  ),
                 ],
               ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 22),
+            Text(
+              tr('কল অ্যালার্ট', 'Call alerts'),
+              style: const TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w800,
+                color: textHi,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              tr('অ্যাপ বন্ধ থাকলেও কল আসার জন্য তিনটিই সবুজ থাকতে হবে।',
+                  'All three must be green for calls to arrive when the app is closed.'),
+              style: const TextStyle(color: inkSoft, fontSize: 12.5),
+            ),
+            const SizedBox(height: 10),
+            const CallAlertsCard(),
+            const SizedBox(height: 18),
             Card(
-              child: Column(
-                children: [
-                  ListTile(
-                    leading: const Icon(Icons.call_rounded, color: tiyaBright),
-                    title: Text(
-                        tr('অডিও ও ভিডিও কল', 'Audio & video calls')),
-                    subtitle: Text(tr(
-                        'চ্যাট খুলে উপরের কল বাটন থেকে কল করুন।',
-                        'Open a chat and use the call buttons at the top.')),
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  ListTile(
-                    leading: const Icon(Icons.info_outline_rounded, color: tiyaBright),
-                    title: const Text('DUET'),
-                    subtitle: Text(tr(
-                        'বাংলাদেশ থেকে তৈরি মেসেজিং অ্যাপ • সংস্করণ 1.0.0',
-                        'Messaging app made in Bangladesh • Version 1.0.0')),
-                  ),
-                ],
+              child: ListTile(
+                leading: const Icon(Icons.info_outline_rounded,
+                    color: tiyaBright),
+                title: const Text('DUET'),
+                subtitle: Text(tr(
+                    'বাংলাদেশ থেকে তৈরি মেসেজিং অ্যাপ • সংস্করণ 1.0.0',
+                    'Messaging app made in Bangladesh • Version 1.0.0')),
               ),
             ),
             const SizedBox(height: 22),
             OutlinedButton.icon(
               style: OutlinedButton.styleFrom(
                 foregroundColor: danger,
-                side: const BorderSide(color: Color(0xFF4A2326)),
-                backgroundColor: const Color(0xFF1E1214),
+                side: const BorderSide(color: Color(0xFFFFC9C9)),
+                backgroundColor: Colors.white,
                 padding: const EdgeInsets.symmetric(vertical: 15),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(16),
@@ -3988,6 +4612,7 @@ class ProfilePage extends StatelessWidget {
                   );
                   return;
                 }
+                await Presence.goOffline();
                 await removeCurrentFcmToken();
                 await auth.signOut();
               },
@@ -4153,6 +4778,7 @@ class CallManager {
             !session.screenVisible &&
             !session.finished) {
           timer.cancel();
+          session.screenVisible = true;
           nav.push(
             MaterialPageRoute(
               fullscreenDialog: true,
@@ -4165,6 +4791,7 @@ class CallManager {
       });
       return;
     }
+    session.screenVisible = true;
     navigator.push(
       MaterialPageRoute(
         fullscreenDialog: true,
@@ -4208,13 +4835,25 @@ class CallManager {
           }
         } catch (_) {}
       }
-      final liveId = active.value?.callId;
+      bool isLive(String id) {
+        final current = active.value;
+        return current != null &&
+            !current.finished &&
+            current.callId == id;
+      }
+
+      bool isFresh(Map<String, dynamic>? data) {
+        final created = data?['createdAt'] as Timestamp?;
+        return created != null &&
+            DateTime.now().difference(created.toDate()) <
+                const Duration(seconds: 150);
+      }
 
       // Native call UI left over from a killed process.
       try {
         final calls = await FlutterCallkitIncoming.activeCalls();
         for (final call in calls) {
-          if (call.id.isEmpty || call.id == liveId) continue;
+          if (call.id.isEmpty || isLive(call.id)) continue;
           try {
             final snap = await db.collection('calls').doc(call.id).get();
             final data = snap.data();
@@ -4236,8 +4875,10 @@ class CallManager {
                     .update({'status': 'missed'}).catchError((_) {});
               }
               await FlutterCallkitIncoming.endCall(call.id);
-            } else if (status == 'accepted') {
+            } else if (status == 'accepted' && !isFresh(data)) {
               // Media peer died with the old process: end it for both.
+              // Fresh accepted calls are left alone: the user may
+              // have just accepted from the closed-app call screen.
               await db
                   .collection('calls')
                   .doc(call.id)
@@ -4264,7 +4905,7 @@ class CallManager {
               .where('status', isEqualTo: 'accepted')
               .get();
           for (final doc in snap.docs) {
-            if (doc.id == liveId) continue;
+            if (isLive(doc.id) || isFresh(doc.data())) continue;
             await doc.reference
                 .update({'status': 'ended'}).catchError((_) {});
             try {
@@ -4282,7 +4923,7 @@ class CallManager {
             .where('status', isEqualTo: 'ringing')
             .get();
         for (final doc in snap.docs) {
-          if (doc.id == liveId) continue;
+          if (isLive(doc.id)) continue;
           final created = doc.data()['createdAt'] as Timestamp?;
           if (created != null &&
               DateTime.now().difference(created.toDate()) <
@@ -4317,6 +4958,19 @@ Future<void> updateCallStatusIfLive(String callId, String status) async {
   } catch (_) {}
 }
 
+/// On a cold start from the native call screen, Firebase Auth may
+/// still be restoring from disk; Firestore writes made before that
+/// are permission-denied. Wait briefly for the signed-in user.
+Future<void> waitForAuth() async {
+  if (auth.currentUser != null) return;
+  try {
+    await auth
+        .authStateChanges()
+        .firstWhere((user) => user != null)
+        .timeout(const Duration(seconds: 6));
+  } catch (_) {}
+}
+
 /// Native call-screen events (accept / decline / hang up / timeout),
 /// including when the app was closed and the call woke it up.
 void setupCallkitEvents() {
@@ -4345,6 +4999,7 @@ void setupCallkitEvents() {
       }
       if (session == null) return;
       CallManager.instance.openCallScreen();
+      await waitForAuth();
       await session.accept();
     } else if (event is CallEventActionCallDecline) {
       final extra = event.callKitParams.extra ?? {};
@@ -4455,6 +5110,7 @@ class CallSession extends ChangeNotifier {
   bool finished = false;
   bool screenVisible = false;
   int elapsedSeconds = 0;
+  String? otherPhoto;
 
   final localRenderer = RTCVideoRenderer();
   final remoteRenderer = RTCVideoRenderer();
@@ -4465,6 +5121,7 @@ class CallSession extends ChangeNotifier {
   Timer? elapsedTimer;
   Timer? disconnectTimer;
   Timer? connectTimer;
+  Timer? candidateRetryTimer;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? callSub;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? candidateSub;
   final Set<String> seenCandidates = {};
@@ -4518,6 +5175,14 @@ class CallSession extends ChangeNotifier {
     _started = true;
     _ready = Completer<void>();
     speakerOn = video;
+    // Profile photo for the call screen (both directions).
+    unawaited(() async {
+      try {
+        final doc = await db.collection('users').doc(otherUid).get();
+        otherPhoto = doc.data()?['photoBase64']?.toString();
+        if (!finished) notifyListeners();
+      } catch (_) {}
+    }());
     try {
       await localRenderer.initialize();
       await remoteRenderer.initialize();
@@ -4547,17 +5212,25 @@ class CallSession extends ChangeNotifier {
 
   Future<bool> _setupPeer() async {
     unawaited(SoundFx.stopRingback());
+    final mediaConstraints = <String, dynamic>{
+      'audio': true,
+      'video': video
+          ? {
+              'facingMode': 'user',
+              'width': {'ideal': 640},
+              'height': {'ideal': 480},
+            }
+          : false,
+    };
     try {
-      localStream = await navigator.mediaDevices.getUserMedia({
-        'audio': true,
-        'video': video
-            ? {
-                'facingMode': 'user',
-                'width': {'ideal': 640},
-                'height': {'ideal': 480},
-              }
-            : false,
-      });
+      try {
+        localStream =
+            await navigator.mediaDevices.getUserMedia(mediaConstraints);
+      } catch (_) {
+        await Future<void>.delayed(const Duration(milliseconds: 900));
+        localStream =
+            await navigator.mediaDevices.getUserMedia(mediaConstraints);
+      }
     } catch (e) {
       debugPrint('getUserMedia failed: $e');
       _snack(tr(
@@ -4654,6 +5327,33 @@ class CallSession extends ChangeNotifier {
   /// Never sit on "Connecting…" forever: if media does not connect
   /// shortly after the call is accepted, end with a clear message.
   void _armConnectTimeout() {
+    // Defensive: halfway to the timeout, re-apply every remote ICE
+    // candidate once. A candidate lost to a race (arrived before the
+    // remote description, or before this phone finished launching)
+    // otherwise leaves the call on "Connecting…" forever; adding a
+    // duplicate candidate is harmless.
+    candidateRetryTimer?.cancel();
+    candidateRetryTimer = Timer(const Duration(seconds: 12), () async {
+      if (finished || status == 'connected' || pc == null) return;
+      try {
+        await _flushPendingCandidates();
+        final snap = await callRef.collection(theirCandidates).get();
+        for (final doc in snap.docs) {
+          final d = doc.data();
+          try {
+            await pc?.addCandidate(RTCIceCandidate(
+              d['candidate']?.toString(),
+              d['sdpMid']?.toString(),
+              (d['sdpMLineIndex'] as num?)?.toInt(),
+            ));
+          } catch (_) {}
+        }
+        unawaited(recordCallDiagnostic('duet_last_call_push',
+            'still connecting; re-applied ${snap.docs.length} candidates'));
+      } catch (e) {
+        debugPrint('Candidate re-apply failed: $e');
+      }
+    });
     connectTimer?.cancel();
     connectTimer = Timer(const Duration(seconds: 35), () {
       if (finished || status == 'connected') return;
@@ -4668,6 +5368,10 @@ class CallSession extends ChangeNotifier {
   void _onConnected() {
     connectTimer?.cancel();
     connectTimer = null;
+    candidateRetryTimer?.cancel();
+    candidateRetryTimer = null;
+    unawaited(recordCallDiagnostic(
+        'duet_last_call_push', 'call connected'));
     unawaited(SoundFx.stopRingback());
     unawaited(SoundFx.playConnect());
     HapticFeedback.mediumImpact();
@@ -4739,8 +5443,8 @@ class CallSession extends ChangeNotifier {
           android: const AndroidParams(
             isCustomNotification: true,
             isShowLogo: false,
-            backgroundColor: '#0A2E2A',
-            actionColor: '#00A878',
+            backgroundColor: '#075E54',
+            actionColor: '#25D366',
             textColor: '#ffffff',
             isShowCallID: false,
           ),
@@ -4793,13 +5497,15 @@ class CallSession extends ChangeNotifier {
 
       if (isCaller &&
           remoteStatus == 'accepted' &&
-          !accepted &&
+          !remoteDescriptionSet &&
           data['answer'] is Map) {
-        accepted = true;
-        status = 'accepted';
-        _armConnectTimeout();
-        unawaited(SoundFx.stopRingback());
-        ringTimer?.cancel();
+        if (!accepted) {
+          accepted = true;
+          status = 'accepted';
+          _armConnectTimeout();
+          unawaited(SoundFx.stopRingback());
+          ringTimer?.cancel();
+        }
         final answer = Map<String, dynamic>.from(data['answer'] as Map);
         try {
           await pc?.setRemoteDescription(RTCSessionDescription(
@@ -4809,7 +5515,11 @@ class CallSession extends ChangeNotifier {
           remoteDescriptionSet = true;
           await _flushPendingCandidates();
         } catch (e) {
+          // Not fatal yet: the next snapshot retries applying the
+          // answer instead of leaving candidates queued forever.
           debugPrint('Set answer failed: $e');
+          unawaited(recordCallDiagnostic(
+              'duet_last_call_push', 'answer apply failed: $e'));
         }
         notifyListeners();
       } else if (remoteStatus == 'rejected' ||
@@ -4898,27 +5608,52 @@ class CallSession extends ChangeNotifier {
     status = 'accepted';
     _armConnectTimeout();
     notifyListeners();
+    unawaited(recordCallDiagnostic(
+        'duet_last_call_push', 'accepted; connecting'));
     try {
-      final snap = await callRef.get();
-      final offer = snap.data()?['offer'];
-      if (offer is Map) {
-        final o = Map<String, dynamic>.from(offer);
-        await pc!.setRemoteDescription(RTCSessionDescription(
-          o['sdp']?.toString(),
-          o['type']?.toString(),
-        ));
-        remoteDescriptionSet = true;
-        await _flushPendingCandidates();
-      }
+      // Candidates first: queue everything the caller already sent
+      // while this phone was closed/launching.
       _listenToCandidates();
+      Map<String, dynamic>? offer;
+      try {
+        final snap = await callRef
+            .snapshots()
+            .firstWhere((doc) {
+              final data = doc.data();
+              return data?['offer'] is Map ||
+                  data?['status'] == 'ended' ||
+                  data?['status'] == 'rejected' ||
+                  data?['status'] == 'missed';
+            })
+            .timeout(const Duration(seconds: 12));
+        final raw = snap.data()?['offer'];
+        if (raw is Map) offer = Map<String, dynamic>.from(raw);
+      } catch (_) {}
+      if (offer == null) {
+        debugPrint('Accept failed: no offer from caller');
+        unawaited(recordCallDiagnostic(
+            'duet_last_call_push', 'accept failed: no offer'));
+        await endCall(newStatus: 'ended');
+        return;
+      }
+      await pc!.setRemoteDescription(RTCSessionDescription(
+        offer['sdp']?.toString(),
+        offer['type']?.toString(),
+      ));
+      remoteDescriptionSet = true;
+      await _flushPendingCandidates();
       final answer = await pc!.createAnswer();
       await pc!.setLocalDescription(answer);
       await callRef.update({
         'status': 'accepted',
         'answer': {'type': answer.type, 'sdp': answer.sdp},
       });
+      unawaited(recordCallDiagnostic(
+          'duet_last_call_push', 'answer sent; connecting'));
     } catch (e) {
       debugPrint('Accept failed: $e');
+      unawaited(recordCallDiagnostic(
+          'duet_last_call_push', 'accept failed: $e'));
       await endCall(newStatus: 'ended');
     }
   }
@@ -5039,6 +5774,7 @@ class CallSession extends ChangeNotifier {
     elapsedTimer?.cancel();
     disconnectTimer?.cancel();
     connectTimer?.cancel();
+    candidateRetryTimer?.cancel();
     callSub?.cancel();
     candidateSub?.cancel();
     localStream?.getTracks().forEach((t) => t.stop());
@@ -5099,7 +5835,7 @@ class OngoingCallBanner extends StatelessWidget {
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(999),
                         gradient: const LinearGradient(
-                          colors: [Color(0xFF00B383), blue],
+                          colors: [tiyaBright, blue],
                         ),
                         boxShadow: [
                           BoxShadow(
@@ -5175,8 +5911,10 @@ class OngoingCallBanner extends StatelessWidget {
 /// Avatar with expanding tiya rings while a call rings/connects.
 class _PulsingAvatar extends StatefulWidget {
   final String name;
+  final String? photoBase64;
   final bool pulsing;
-  const _PulsingAvatar({required this.name, required this.pulsing});
+  const _PulsingAvatar(
+      {required this.name, this.photoBase64, required this.pulsing});
 
   @override
   State<_PulsingAvatar> createState() => _PulsingAvatarState();
@@ -5232,10 +5970,10 @@ class _PulsingAvatarState extends State<_PulsingAvatar>
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
                       border: Border.all(
-                        color: tiyaBright.withValues(
+                        color: Colors.white.withValues(
                             alpha: widget.pulsing
-                                ? (1 - t) * 0.4
-                                : 0.12),
+                                ? (1 - t) * 0.55
+                                : 0.18),
                         width: 1.6,
                       ),
                     ),
@@ -5249,9 +5987,12 @@ class _PulsingAvatarState extends State<_PulsingAvatar>
           padding: const EdgeInsets.all(4),
           decoration: BoxDecoration(
             shape: BoxShape.circle,
-            border: Border.all(color: tiyaBright, width: 2.5),
+            border: Border.all(color: Colors.white, width: 2.5),
           ),
-          child: InitialAvatar(name: widget.name, radius: 54),
+          child: UserAvatar(
+              name: widget.name,
+              photoBase64: widget.photoBase64,
+              radius: 54),
         ),
       ),
     );
@@ -5308,7 +6049,7 @@ class _CallScreenState extends State<CallScreen> {
     required IconData icon,
     required String label,
     required VoidCallback onPressed,
-    Color background = const Color(0xFF16382F),
+    Color background = const Color(0x33FFFFFF),
     Color foreground = Colors.white,
     double size = 58,
   }) {
@@ -5342,13 +6083,13 @@ class _CallScreenState extends State<CallScreen> {
         session.accepted &&
         session.remoteRenderer.srcObject != null;
     return Scaffold(
-      backgroundColor: surfaceWarm,
+      backgroundColor: navy,
       body: Container(
         decoration: const BoxDecoration(
-          gradient: RadialGradient(
-            center: Alignment(0, -0.35),
-            radius: 1.15,
-            colors: [Color(0xFF0E3A2E), surfaceWarm],
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [tiyaBright, blue, navy],
           ),
         ),
         child: SafeArea(
@@ -5368,6 +6109,7 @@ class _CallScreenState extends State<CallScreen> {
                   children: [
                     _PulsingAvatar(
                       name: session.otherName,
+                      photoBase64: session.otherPhoto,
                       pulsing: !session.accepted ||
                           session.status != 'connected',
                     ),
@@ -5375,7 +6117,7 @@ class _CallScreenState extends State<CallScreen> {
                     Text(
                       session.otherName,
                       style: const TextStyle(
-                        color: textHi,
+                        color: Colors.white,
                         fontSize: 28,
                         fontWeight: FontWeight.w800,
                       ),
@@ -5385,13 +6127,12 @@ class _CallScreenState extends State<CallScreen> {
                       padding: const EdgeInsets.symmetric(
                           horizontal: 14, vertical: 6),
                       decoration: BoxDecoration(
-                        color: pale,
+                        color: Colors.white.withValues(alpha: 0.18),
                         borderRadius: BorderRadius.circular(999),
-                        border: Border.all(color: lineSoft),
                       ),
                       child: Text(session.statusText,
                           style: const TextStyle(
-                              color: tiyaSoft,
+                              color: Colors.white,
                               fontSize: 14,
                               fontWeight: FontWeight.w600)),
                     ),
@@ -5465,8 +6206,8 @@ class _CallScreenState extends State<CallScreen> {
                               ? Icons.videocam_rounded
                               : Icons.call_rounded,
                           label: tr('ধরুন', 'Accept'),
-                          background: tiyaBright,
-                          foreground: const Color(0xFF04241A),
+                          background: const Color(0xFF25D366),
+                          foreground: Colors.white,
                           size: 68,
                           onPressed: () => session.accept(),
                         ),
@@ -5483,7 +6224,7 @@ class _CallScreenState extends State<CallScreen> {
                               : tr('মিউট', 'Mute'),
                           background: session.muted
                               ? Colors.white
-                              : const Color(0xFF16382F),
+                              : const Color(0x33FFFFFF),
                           foreground: session.muted ? navy : Colors.white,
                           onPressed: session.toggleMute,
                         ),
@@ -5494,7 +6235,7 @@ class _CallScreenState extends State<CallScreen> {
                           label: tr('স্পিকার', 'Speaker'),
                           background: session.speakerOn
                               ? Colors.white
-                              : const Color(0xFF16382F),
+                              : const Color(0x33FFFFFF),
                           foreground:
                               session.speakerOn ? navy : Colors.white,
                           onPressed: () => session.toggleSpeaker(),
@@ -5506,7 +6247,7 @@ class _CallScreenState extends State<CallScreen> {
                                 : Icons.videocam_off,
                             label: tr('ক্যামেরা', 'Camera'),
                             background: session.cameraOn
-                                ? const Color(0xFF16382F)
+                                ? const Color(0x33FFFFFF)
                                 : Colors.white,
                             foreground:
                                 session.cameraOn ? Colors.white : navy,
